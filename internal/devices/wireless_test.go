@@ -268,3 +268,30 @@ func TestRegisteredAddressAlsoHidesItsMDNSAlias(t *testing.T) {
 		t.Fatalf("known route was duplicated, or another unregistered port was hidden: %#v", found)
 	}
 }
+
+func TestScanWirelessShowsChangedPortForOfflineMDNSLink(t *testing.T) {
+	const name = "adb-phone-port-changed"
+	const oldEndpoint = "192.0.2.8:43217"
+	const newEndpoint = "192.0.2.8:49999"
+	registry := wirelessRegistry(t, func(request string) string {
+		if request == "host:mdns:services" {
+			return name + " " + adb.MDNSConnect + " " + newEndpoint + "\n"
+		}
+		t.Errorf("unexpected ADB request %q", request)
+		return ""
+	})
+	registered, err := registry.Register(context.Background(), "admin", Registration{DisplayName: "phone", LinkRequest: LinkRequest{Kind: "wifi", Endpoint: oldEndpoint}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = registry.db.Exec(`UPDATE device_links SET observed_serial=? WHERE id=?`, name+"."+adb.MDNSConnect, registered.LinkID); err != nil {
+		t.Fatal(err)
+	}
+	services, err := registry.ScanWireless(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(services) != 1 || services[0].Endpoint != newEndpoint {
+		t.Fatalf("changed wireless port for offline link was hidden: %#v", services)
+	}
+}

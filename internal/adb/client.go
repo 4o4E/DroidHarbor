@@ -19,6 +19,13 @@ const (
 	maxServiceSize = 0xffff
 )
 
+var (
+	// ErrConnectRejected indicates the ADB server explicitly confirmed a failed connect.
+	ErrConnectRejected = diagnostics.New("ADB server rejected connect")
+	// ErrNotConnected indicates the target serial is not currently connected on the ADB server.
+	ErrNotConnected = diagnostics.New("ADB target is not connected")
+)
+
 // Device is one entry from the ADB server's host:devices-l snapshot.
 type Device struct {
 	Serial      string
@@ -317,6 +324,15 @@ func (c *Client) Connect(ctx context.Context, endpoint string) (string, error) {
 	return c.hostAction(ctx, "host:connect:"+endpoint, "connect")
 }
 
+// Disconnect explicitly disconnects one wireless ADB target without affecting
+// other transports. Empty targets are rejected so wildcard disconnect cannot run.
+func (c *Client) Disconnect(ctx context.Context, target string) (string, error) {
+	if err := validateDisconnectTarget(target); err != nil {
+		return "", err
+	}
+	return c.hostAction(ctx, "host:disconnect:"+target, "disconnect")
+}
+
 // Pair explicitly pairs an endpoint. pairingCode is sent only in the smart-socket
 // request and is never included in returned errors.
 func (c *Client) Pair(ctx context.Context, endpoint, pairingCode string) (string, error) {
@@ -327,6 +343,22 @@ func (c *Client) Pair(ctx context.Context, endpoint, pairingCode string) (string
 		return "", errors.New("invalid ADB pairing code")
 	}
 	return c.hostAction(ctx, "host:pair:"+pairingCode+":"+endpoint, "pair")
+}
+
+func validateDisconnectTarget(target string) error {
+	if target == "" || strings.ContainsAny(target, " \t\x00\r\n") {
+		return errors.New("invalid ADB disconnect target")
+	}
+	if validateEndpoint(target) == nil {
+		return nil
+	}
+	trimmed := strings.TrimSuffix(target, ".")
+	for _, suffix := range [...]string{"." + MDNSConnect, "." + MDNSLegacy} {
+		if strings.HasSuffix(trimmed, suffix) && len(trimmed) > len(suffix) {
+			return nil
+		}
+	}
+	return errors.New("ADB disconnect target must be host:port or an mDNS connect serial")
 }
 
 func validateEndpoint(endpoint string) error {
@@ -348,12 +380,9 @@ func (c *Client) hostAction(ctx context.Context, service, action string) (string
 	payload, err := c.request(ctx, service)
 	if err != nil {
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			return "", diagnostics.WrapStage("adb."+action+".request", ctx.Err())
 		}
-		if action == "pair" {
-			return "", diagnostics.WrapStage("adb.pair.request", err)
-		}
-		return "", err
+		return "", diagnostics.WrapStage("adb."+action+".request", err)
 	}
 	result := strings.TrimSpace(string(payload))
 	lower := strings.ToLower(result)
@@ -365,7 +394,25 @@ func (c *Client) hostAction(ctx context.Context, service, action string) (string
 		if result == "" {
 			return "", diagnostics.New("ADB server returned an empty connect result")
 		}
+		if strings.HasPrefix(lower, "unable to connect to ") ||
+			strings.HasPrefix(lower, "cannot connect to ") ||
+			strings.HasPrefix(lower, "failed to connect to ") ||
+			strings.HasPrefix(lower, "failed to resolve host ") ||
+			strings.HasPrefix(lower, "failed to authenticate to ") {
+			return "", ErrConnectRejected
+		}
 		return "", diagnostics.New("ADB connect was not confirmed by the server")
+	case "disconnect":
+		if strings.HasPrefix(lower, "disconnected ") {
+			return result, nil
+		}
+		if strings.Contains(lower, "no such device") {
+			return "", ErrNotConnected
+		}
+		if result == "" {
+			return "", diagnostics.New("ADB server returned an empty disconnect result")
+		}
+		return "", diagnostics.New("ADB disconnect was not confirmed by the server")
 	case "pair":
 		if strings.HasPrefix(lower, "successfully paired to ") {
 			return result, nil

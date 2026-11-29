@@ -180,7 +180,7 @@ Skill 流程：观察能力 → 生成任务身份/秘密 → 以所需标签认
 | `PATCH /devices/{id}/links/{linkId}` | 管理员；设备预期 version、新 Wi-Fi endpoint | 保留设备/链路身份，关闭旧代次并重新核验；旧版本或地址占用返回 409 |
 | `POST /devices/{id}/links/{linkId}/pair` | 管理员；配对 endpoint/临时配对码 | 通过服务端 ADB 配对，状态反馈；码不保存 |
 | `POST /devices/{id}/links/{linkId}/connect`、`/verify` | 管理员；显式连接/归属核验 | connect 不等于身份通过；迟到连接结果不能覆盖更新后的地址；verify 冲突保持不可分配 |
-| `POST /devices/{id}/refresh` | 管理员；已登记设备 | 获取当前清单及必要身份核验；较慢查询不能覆盖较新 tracker，保留维护意图，不进行配对或 connect |
+| `POST /devices/{id}/refresh` | 管理员；已登记设备 | 获取当前清单及必要身份核验；离线无线设备可定向断开僵死连接并重连（已核验设备端口变化时按 mDNS 追回并复核同机硬件）；较慢查询不能覆盖较新 tracker，保留维护意图，不进行配对 |
 | `PATCH /devices/{id}` | 管理员；名称/标签或启停分配、预期版本 | 信息修改与维护请求分别提交，不能伪装为一次原子操作；标签不迁移租约，维护必须撤销回收；冲突返回 409 |
 | `POST /devices/{id}/recover` | 管理员 | 显式重试资源核验；清理未确认仍隔离，排队旧请求不得清理已进入新租约的设备 |
 | `POST /leases` | 调用凭证；taskId、taskSecret、requiredTags、Idempotency-Key | 原子创建，返回 leaseId/deviceId/generation/expiresAt；没有 ttl 参数；相同请求返回原结果 |

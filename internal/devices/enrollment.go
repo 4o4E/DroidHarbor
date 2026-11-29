@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"droidharbor/internal/adb"
 	"droidharbor/internal/diagnostics"
 	"droidharbor/internal/identity"
 )
@@ -263,52 +264,62 @@ func (r *Registry) Pair(ctx context.Context, actorID, deviceID, linkID, pairingE
 }
 
 func (r *Registry) Connect(ctx context.Context, actorID, deviceID, linkID string) error {
+	_, _, err := r.connectLink(ctx, actorID, deviceID, linkID)
+	return err
+}
+
+func (r *Registry) connectLink(ctx context.Context, actorID, deviceID, linkID string) (bool, string, error) {
 	link, kind, err := r.registered(ctx, deviceID, linkID)
 	if err != nil {
-		return err
+		return false, "", err
 	}
 	if kind != "wifi" {
-		return &Error{Code: "INVALID_REQUEST", Message: "USB 链路由设备发现接入，无需网络连接", Status: 422}
+		return false, "", &Error{Code: "INVALID_REQUEST", Message: "USB 链路由设备发现接入，无需网络连接", Status: 422}
 	}
 	operationID, err := r.beginNetworkAction(ctx, actorID, deviceID, linkID, "device.link.connect")
 	if err != nil {
-		return err
+		return false, "", err
 	}
 	result, err := r.client.Connect(ctx, link.endpoint)
 	if err != nil {
-		return unknownAction(err)
+		if errors.Is(err, adb.ErrConnectRejected) {
+			_, _ = r.db.ExecContext(context.WithoutCancel(ctx), `UPDATE operation_records SET status='failed',result_code='DEVICE_DISCONNECTED',finished_at=? WHERE id=?`, time.Now().UTC().UnixMilli(), operationID)
+			return false, "", &Error{Code: "DEVICE_DISCONNECTED", Message: "无法连接该无线地址，请检查手机无线调试是否开启且与 ADB Server 同网", Status: 503, Cause: err}
+		}
+		return false, "", unknownAction(err)
 	}
+	alreadyConnected := strings.HasPrefix(strings.ToLower(result), "already connected to ")
 	prefix := "connected to "
-	if strings.HasPrefix(strings.ToLower(result), "already connected to ") {
+	if alreadyConnected {
 		prefix = "already connected to "
 	}
 	serial := result[len(prefix):]
 	if err = validateLink(LinkRequest{Kind: "wifi", Endpoint: serial}); err != nil {
-		return &Error{Code: "ADB_RESULT_UNKNOWN", Message: "连接请求已发送，但无法确认返回的设备地址", Status: 502}
+		return false, "", &Error{Code: "ADB_RESULT_UNKNOWN", Message: "连接请求已发送，但无法确认返回的设备地址", Status: 502}
 	}
 	r.mutations.Lock()
 	defer r.mutations.Unlock()
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
-		return unknownAction(err)
+		return false, "", unknownAction(err)
 	}
 	defer tx.Rollback()
 	updated, err := tx.ExecContext(ctx, `UPDATE device_links SET observed_serial=? WHERE id=? AND endpoint=?`, serial, linkID, link.endpoint)
 	if err != nil {
-		return unknownAction(err)
+		return false, "", unknownAction(err)
 	}
 	count, err := updated.RowsAffected()
 	if err != nil {
-		return unknownAction(err)
+		return false, "", unknownAction(err)
 	}
 	if count != 1 {
-		return unknownAction(errors.New("link endpoint changed during ADB connect"))
+		return false, "", unknownAction(errors.New("link endpoint changed during ADB connect"))
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE operation_records SET status='succeeded',result_code='OK',finished_at=? WHERE id=?`, time.Now().UTC().UnixMilli(), operationID); err != nil {
-		return unknownAction(err)
+		return false, "", unknownAction(err)
 	}
 	if err = tx.Commit(); err != nil {
-		return unknownAction(err)
+		return false, "", unknownAction(err)
 	}
 	// A changed endpoint mapping invalidates existing streams before any probe.
 	r.mu.Lock()
@@ -324,7 +335,7 @@ func (r *Registry) Connect(ctx context.Context, actorID, deviceID, linkID string
 		r.enqueueLocked()
 	}
 	r.mu.Unlock()
-	return nil
+	return alreadyConnected, serial, nil
 }
 
 func (r *Registry) Verify(ctx context.Context, actorID, deviceID, linkID string) (Evidence, error) {
@@ -335,9 +346,9 @@ func (r *Registry) Verify(ctx context.Context, actorID, deviceID, linkID string)
 		return Evidence{}, err
 	}
 	r.mu.RLock()
-	observed, found := r.discovered[link.serial]
+	observed, _, found, ambiguous := r.observeLinkLocked(link.serial, link.endpoint)
 	epoch, version := r.epoch, r.version
-	usable := r.ready && found && !r.ambiguous[link.serial] && observed.State == "device" && observed.TransportID != 0
+	usable := r.ready && found && !ambiguous && observed.State == "device" && observed.TransportID != 0
 	r.mu.RUnlock()
 	if !usable {
 		return Evidence{}, &Error{Code: "DEVICE_DISCONNECTED", Message: "链路尚未连接或手机尚未授权", Status: 503}
@@ -421,26 +432,38 @@ func (r *Registry) Verify(ctx context.Context, actorID, deviceID, linkID string)
 	return evidence, nil
 }
 
-// Refresh re-reads ADB, reconnects a saved Wi-Fi route when needed and verifies
-// the same phone. It preserves allocation intent and never revives an AI task.
+type refreshLink struct {
+	id, kind, endpoint, serial string
+	observedState              string
+	observedSerial             string
+}
+
+// Refresh re-reads ADB, reconnects saved Wi-Fi routes (clearing stuck offline
+// transports and discovering changed mDNS ports when hardware matches) and
+// verifies the same phone. It preserves allocation intent and never revives an AI task.
 func (r *Registry) Refresh(ctx context.Context, actorID, deviceID string) error {
-	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	refreshCtx, cancel := context.WithTimeout(ctx, r.timeout*3)
 	defer cancel()
-	var snapshotErr *Error
-	if err := r.refreshInventory(ctx); err != nil && (!errors.As(err, &snapshotErr) || snapshotErr.Code != "DEVICE_STATE_CHANGED") {
+	syncCtx, syncCancel := context.WithTimeout(refreshCtx, r.timeout)
+	err := r.syncInventoryForRefresh(syncCtx)
+	syncCancel()
+	if err != nil {
 		return err
 	}
 	// A racing tracker update is already the newer inventory; use it for
 	// the same refresh instead of asking the administrator to click again.
-	rows, err := r.db.QueryContext(ctx, `SELECT l.id,l.kind,coalesce(l.observed_serial,l.endpoint) FROM devices d LEFT JOIN device_links l ON l.device_id=d.id WHERE d.id=? AND d.removed_at IS NULL ORDER BY CASE WHEN l.kind='usb' THEN 0 ELSE 1 END,l.id`, deviceID)
+	rows, err := r.db.QueryContext(refreshCtx, `SELECT l.id,l.kind,l.endpoint,coalesce(l.observed_serial,l.endpoint),l.identity_evidence FROM devices d LEFT JOIN device_links l ON l.device_id=d.id WHERE d.id=? AND d.removed_at IS NULL ORDER BY CASE WHEN l.kind='usb' THEN 0 ELSE 1 END,coalesce(l.last_seen_at,0) DESC,l.id`, deviceID)
 	if err != nil {
 		return err
 	}
 	found, online, unauthorized := false, false, false
-	candidate, wireless, retryOnline := "", "", ""
+	candidate, retryOnline := "", ""
+	var authorizing *refreshLink
+	var wifiLinks []refreshLink
+	var expectedEvidence *Evidence
 	for rows.Next() {
-		var linkID, kind, serial sql.NullString
-		if err = rows.Scan(&linkID, &kind, &serial); err != nil {
+		var linkID, kind, endpoint, serial, evidenceText sql.NullString
+		if err = rows.Scan(&linkID, &kind, &endpoint, &serial, &evidenceText); err != nil {
 			rows.Close()
 			return err
 		}
@@ -448,24 +471,39 @@ func (r *Registry) Refresh(ctx context.Context, actorID, deviceID string) error 
 		if !linkID.Valid {
 			continue
 		}
-		if wireless == "" && kind.String == "wifi" {
-			wireless = linkID.String
-		}
-		r.mu.RLock()
-		if current := r.live[linkID.String]; current != nil && current.ctx.Err() == nil {
-			online = true
-			if retryOnline == "" && r.issues[linkID.String] != "" {
-				retryOnline = linkID.String
+		if expectedEvidence == nil && evidenceText.Valid {
+			var parsed Evidence
+			if json.Unmarshal([]byte(evidenceText.String), &parsed) == nil && parsed.Serial != "" {
+				expectedEvidence = &parsed
 			}
 		}
-		observed, exists := r.discovered[serial.String]
-		if candidate == "" && r.ready && exists && !r.ambiguous[serial.String] && observed.State == "device" && observed.TransportID != 0 {
-			candidate = linkID.String
+		link := refreshLink{id: linkID.String, kind: kind.String, endpoint: endpoint.String, serial: serial.String}
+		r.mu.RLock()
+		if current := r.live[link.id]; current != nil && current.ctx.Err() == nil {
+			online = true
+			if retryOnline == "" && r.issues[link.id] != "" {
+				retryOnline = link.id
+			}
+		}
+		observed, matchedSerial, exists, ambiguous := r.observeLinkLocked(link.serial, link.endpoint)
+		if exists {
+			link.observedState = observed.State
+			link.observedSerial = matchedSerial
+		}
+		if candidate == "" && r.ready && exists && !ambiguous && observed.State == "device" && observed.TransportID != 0 {
+			candidate = link.id
 		}
 		if exists && observed.State == "unauthorized" {
 			unauthorized = true
 		}
+		if authorizing == nil && exists && observed.State == "authorizing" {
+			copyLink := link
+			authorizing = &copyLink
+		}
 		r.mu.RUnlock()
+		if link.kind == "wifi" {
+			wifiLinks = append(wifiLinks, link)
+		}
 	}
 	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
 		return err
@@ -474,52 +512,528 @@ func (r *Registry) Refresh(ctx context.Context, actorID, deviceID string) error 
 		return &Error{Code: "DEVICE_NOT_FOUND", Message: "设备不存在", Status: 404}
 	}
 	if !online {
+		if candidate == "" && authorizing != nil {
+			observed, _, waitErr := r.waitForLinkReady(refreshCtx, authorizing.serial, authorizing.endpoint, min(r.timeout, 3*time.Second))
+			if waitErr != nil {
+				return waitErr
+			}
+			switch observed.State {
+			case "device":
+				if observed.TransportID != 0 {
+					candidate = authorizing.id
+				}
+			case "unauthorized", "authorizing":
+				unauthorized = true
+			}
+		}
 		if candidate == "" && unauthorized {
 			return &Error{Code: "DEVICE_UNAUTHORIZED", Message: "请在手机上允许调试连接后再刷新", Status: 503}
 		}
-		if candidate == "" && wireless != "" {
-			if err = r.Connect(ctx, actorID, deviceID, wireless); err != nil {
+		verified := false
+		if candidate == "" && len(wifiLinks) > 0 {
+			if err = r.reconnectWireless(refreshCtx, actorID, deviceID, wifiLinks, expectedEvidence); err != nil {
 				return err
 			}
-			link, _, lookupErr := r.registered(ctx, deviceID, wireless)
-			if lookupErr != nil {
-				return lookupErr
-			}
-			if err = r.refreshInventory(ctx); err != nil {
-				// A newer tracker observation wins over this one-shot read.
-				var stateError *Error
-				r.mu.RLock()
-				observed, exists := r.discovered[link.serial]
-				current := r.ready && exists && !r.ambiguous[link.serial] && observed.State == "device" && observed.TransportID != 0
-				r.mu.RUnlock()
-				if !errors.As(err, &stateError) || stateError.Code != "DEVICE_STATE_CHANGED" || !current {
-					return err
-				}
-			}
-			candidate = wireless
+			verified = true
 		}
-		if candidate == "" {
-			return &Error{Code: "DEVICE_DISCONNECTED", Message: "设备仍未连接，请检查 USB 连接或手机无线调试状态后再刷新", Status: 503}
-		}
-		if _, err = r.Verify(ctx, actorID, deviceID, candidate); err != nil {
-			return err
+		if !verified {
+			if candidate == "" {
+				return &Error{Code: "DEVICE_DISCONNECTED", Message: "设备仍未连接，请检查 USB 连接或手机无线调试状态后再刷新", Status: 503}
+			}
+			if _, err = r.Verify(refreshCtx, actorID, deviceID, candidate); err != nil {
+				return err
+			}
 		}
 	} else if retryOnline != "" {
 		// Repair failed metadata without replacing the verified live generation.
-		if _, err = r.Verify(ctx, actorID, deviceID, retryOnline); err != nil {
+		if _, err = r.Verify(refreshCtx, actorID, deviceID, retryOnline); err != nil {
 			return err
 		}
 	}
 	var allocation string
-	if err = r.db.QueryRowContext(ctx, `SELECT allocation_state FROM devices WHERE id=?`, deviceID).Scan(&allocation); err != nil {
+	if err = r.db.QueryRowContext(refreshCtx, `SELECT allocation_state FROM devices WHERE id=?`, deviceID).Scan(&allocation); err != nil {
 		return err
 	}
 	if allocation == "quarantined" || allocation == "reclaiming" {
-		if err = r.manager.RetryRecovery(ctx, deviceID); err != nil {
+		if err = r.manager.RetryRecovery(refreshCtx, deviceID); err != nil {
 			return err
 		}
 	}
 	r.logger.Info("device_state_refreshed", "deviceId", deviceID)
+	return nil
+}
+
+func (r *Registry) syncInventoryForRefresh(ctx context.Context) error {
+	var stateErr *Error
+	err := r.refreshInventory(ctx)
+	if err == nil || (errors.As(err, &stateErr) && stateErr.Code == "DEVICE_STATE_CHANGED") {
+		return nil
+	}
+	return err
+}
+
+func (r *Registry) waitForLinkReady(ctx context.Context, serial, endpoint string, maxWait time.Duration) (adb.Device, string, error) {
+	pollInterval := min(150*time.Millisecond, max(r.timeout/10, 10*time.Millisecond))
+	deadline := time.Now().Add(maxWait)
+	var last adb.Device
+	var lastSerial string
+	for attempt := 0; ; attempt++ {
+		if attempt > 0 {
+			timer := time.NewTimer(pollInterval)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return last, lastSerial, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		r.mu.RLock()
+		observed, matched, found, ambiguous := r.observeLinkLocked(serial, endpoint)
+		ready := r.ready
+		r.mu.RUnlock()
+		if attempt == 0 || !ready || !found || ambiguous || observed.State != "device" || observed.TransportID == 0 {
+			syncCtx, syncCancel := context.WithTimeout(ctx, r.timeout)
+			err := r.syncInventoryForRefresh(syncCtx)
+			syncCancel()
+			if err != nil {
+				return last, lastSerial, err
+			}
+			r.mu.RLock()
+			observed, matched, found, ambiguous = r.observeLinkLocked(serial, endpoint)
+			ready = r.ready
+			r.mu.RUnlock()
+		}
+		if found {
+			last, lastSerial = observed, matched
+		}
+		if ready && found && !ambiguous && observed.State == "device" && observed.TransportID != 0 {
+			return observed, matched, nil
+		}
+		if found && observed.State == "unauthorized" {
+			return observed, matched, nil
+		}
+		if time.Now().After(deadline) {
+			return last, lastSerial, nil
+		}
+	}
+}
+
+func (r *Registry) disconnectStale(ctx context.Context, target string) {
+	if target == "" {
+		return
+	}
+	disconnectCtx, cancel := context.WithTimeout(ctx, min(r.timeout, 3*time.Second))
+	defer cancel()
+	if _, err := r.client.Disconnect(disconnectCtx, target); err != nil && !errors.Is(err, adb.ErrNotConnected) {
+		r.logger.Warn("adb_stale_disconnect_failed", "cause", diagnostics.Cause(err))
+	}
+}
+
+func (r *Registry) reconnectWireless(ctx context.Context, actorID, deviceID string, wifiLinks []refreshLink, expected *Evidence) error {
+	var unregisteredWifi int
+	if expected != nil {
+		matched, candidates, err := r.tryDiscoveredWireless(ctx, actorID, deviceID, wifiLinks, *expected)
+		unregisteredWifi = candidates
+		if err != nil {
+			return err
+		}
+		if matched {
+			return nil
+		}
+		if r.hasDiscoveredMDNS() {
+			matched, err = r.tryDiscoveredMDNS(ctx, actorID, deviceID, wifiLinks, *expected)
+			if err != nil {
+				return err
+			}
+			if matched {
+				return nil
+			}
+		}
+	}
+	var lastErr error
+	hasFallback := len(wifiLinks) > 1 || expected != nil
+	perAttemptTimeout := r.timeout
+	if hasFallback {
+		perAttemptTimeout = min(r.timeout, 6*time.Second)
+	}
+	for _, link := range wifiLinks {
+		err := r.reconnectSavedWifiLink(ctx, actorID, deviceID, link, perAttemptTimeout)
+		if err == nil {
+			return nil
+		}
+		var devErr *Error
+		if errors.As(err, &devErr) && (devErr.Code == "IDENTITY_CONFLICT" || devErr.Code == "DEVICE_UNAUTHORIZED" || devErr.Code == "ADB_UNAVAILABLE") {
+			return err
+		}
+		lastErr = err
+	}
+	var mdnsTotal, mdnsCandidates int
+	if expected != nil {
+		recovered, total, matched, err := r.reconnectViaMDNS(ctx, actorID, deviceID, wifiLinks, *expected)
+		mdnsTotal, mdnsCandidates = total, matched
+		if recovered {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if lastErr == nil {
+		lastErr = &Error{Code: "DEVICE_DISCONNECTED", Message: "设备仍未连接，请检查 USB 连接或手机无线调试状态后再刷新", Status: 503}
+	}
+	initialState := wifiLinks[0].observedState
+	if initialState == "" {
+		initialState = "absent"
+	}
+	r.logger.Warn("device_wireless_reconnect_failed",
+		"deviceId", deviceID,
+		"savedLinks", len(wifiLinks),
+		"initialState", initialState,
+		"unregisteredOnlineWifi", unregisteredWifi,
+		"mdnsServices", mdnsTotal,
+		"mdnsCandidates", mdnsCandidates,
+		"cause", diagnostics.Cause(lastErr),
+	)
+	return lastErr
+}
+
+func (r *Registry) reconnectSavedWifiLink(ctx context.Context, actorID, deviceID string, link refreshLink, connectTimeout time.Duration) error {
+	// Clear a stuck offline transport before connecting so ADB opens a fresh socket
+	// instead of replying "already connected" against a dead TCP stream.
+	if link.observedState == "offline" {
+		r.disconnectStale(ctx, link.observedSerial)
+	}
+	connectCtx, cancel := context.WithTimeout(ctx, connectTimeout)
+	alreadyConnected, connectedSerial, err := r.connectLink(connectCtx, actorID, deviceID, link.id)
+	cancel()
+	if err != nil {
+		return err
+	}
+	waitBudget := min(r.timeout, 3*time.Second)
+	if alreadyConnected {
+		waitBudget = min(r.timeout, time.Second)
+	}
+	observed, matchedSerial, err := r.waitForLinkReady(ctx, connectedSerial, link.endpoint, waitBudget)
+	if err != nil {
+		return err
+	}
+	// If ADB reported already connected while the transport stayed offline,
+	// perform one targeted disconnect and fresh connect.
+	if alreadyConnected && observed.State == "offline" {
+		target := matchedSerial
+		if target == "" {
+			target = connectedSerial
+		}
+		r.disconnectStale(ctx, target)
+		retryCtx, retryCancel := context.WithTimeout(ctx, connectTimeout)
+		_, connectedSerial, err = r.connectLink(retryCtx, actorID, deviceID, link.id)
+		retryCancel()
+		if err != nil {
+			return err
+		}
+		observed, _, err = r.waitForLinkReady(ctx, connectedSerial, link.endpoint, min(r.timeout, 3*time.Second))
+		if err != nil {
+			return err
+		}
+	}
+	if observed.State == "unauthorized" || observed.State == "authorizing" {
+		return &Error{Code: "DEVICE_UNAUTHORIZED", Message: "请在手机上允许调试连接后再刷新", Status: 503}
+	}
+	_, err = r.Verify(ctx, actorID, deviceID, link.id)
+	return err
+}
+
+// tryDiscoveredWireless checks already-connected unregistered Wi-Fi endpoints
+// in ADB (e.g. after a DHCP IP change on tcpip:5555) and relocates the saved
+// Wi-Fi link only after exact hardware-triple verification succeeds.
+func (r *Registry) tryDiscoveredWireless(ctx context.Context, actorID, deviceID string, wifiLinks []refreshLink, expected Evidence) (bool, int, error) {
+	registered, err := r.registeredEndpoints(ctx)
+	if err != nil {
+		return false, 0, err
+	}
+	var candidates []adb.Device
+	r.mu.RLock()
+	if r.ready {
+		for serial, observed := range r.discovered {
+			if r.ambiguous[serial] || observed.State != "device" || observed.TransportID == 0 || registered[serial] {
+				continue
+			}
+			if validateLink(LinkRequest{Kind: "wifi", Endpoint: serial}) != nil {
+				continue
+			}
+			if propDevice := observed.Properties["device"]; propDevice != "" && propDevice != expected.Product {
+				continue
+			}
+			candidates = append(candidates, observed)
+		}
+	}
+	r.mu.RUnlock()
+	for _, observed := range candidates {
+		err := r.verifyAndRelocateWireless(ctx, actorID, deviceID, wifiLinks[0].id, observed.Serial, observed.Serial, expected, false)
+		if err == nil {
+			return true, len(candidates), nil
+		}
+		var devErr *Error
+		if errors.As(err, &devErr) && devErr.Code == "IDENTITY_CONFLICT" {
+			continue
+		}
+		return false, len(candidates), err
+	}
+	return false, len(candidates), nil
+}
+
+func (r *Registry) tryDiscoveredMDNS(ctx context.Context, actorID, deviceID string, wifiLinks []refreshLink, expected Evidence) (bool, error) {
+	mdnsCtx, cancel := context.WithTimeout(ctx, min(r.timeout, 3*time.Second))
+	services, err := r.client.MDNSServices(mdnsCtx)
+	cancel()
+	if err != nil || len(services) == 0 {
+		return false, nil
+	}
+	for _, service := range services {
+		if service.Type == adb.MDNSPairing {
+			continue
+		}
+		alias := service.Name + "." + service.Type
+		r.mu.RLock()
+		observed, matchedSerial, found, ambiguous := r.observeLinkLocked(alias, alias+".")
+		ready := r.ready
+		r.mu.RUnlock()
+		if !ready || !found || ambiguous || observed.State != "device" || observed.TransportID == 0 {
+			continue
+		}
+		matchedLink, ok := matchWifiLinkForService(wifiLinks, service, expected)
+		if !ok {
+			continue
+		}
+		err := r.verifyAndRelocateWireless(ctx, actorID, deviceID, matchedLink.id, service.Endpoint, matchedSerial, expected, false)
+		if err == nil {
+			return true, nil
+		}
+		var devErr *Error
+		if errors.As(err, &devErr) && devErr.Code == "IDENTITY_CONFLICT" {
+			continue
+		}
+		return false, err
+	}
+	return false, nil
+}
+
+func (r *Registry) reconnectViaMDNS(ctx context.Context, actorID, deviceID string, wifiLinks []refreshLink, expected Evidence) (bool, int, int, error) {
+	mdnsCtx, cancel := context.WithTimeout(ctx, min(r.timeout, 3*time.Second))
+	services, err := r.client.MDNSServices(mdnsCtx)
+	cancel()
+	if err != nil || len(services) == 0 {
+		return false, 0, 0, nil
+	}
+	registered, err := r.registeredEndpoints(ctx)
+	if err != nil {
+		return false, len(services), 0, err
+	}
+	type candidate struct {
+		service adb.MDNSService
+		link    refreshLink
+		tier    int
+	}
+	seen := make(map[string]bool)
+	var candidates []candidate
+	for _, service := range services {
+		if service.Type == adb.MDNSPairing || registered[service.Endpoint] || seen[service.Endpoint] {
+			continue
+		}
+		link, tier := matchWifiLinkTier(wifiLinks, service, expected)
+		if tier == 0 {
+			continue
+		}
+		seen[service.Endpoint] = true
+		candidates = append(candidates, candidate{service: service, link: link, tier: tier})
+	}
+	if len(candidates) == 0 {
+		return false, len(services), 0, nil
+	}
+	// Try exact mDNS service-name/serial matches before same-IP port matches.
+	var conflictErr error
+	for _, targetTier := range [...]int{1, 2} {
+		for _, item := range candidates {
+			if item.tier != targetTier {
+				continue
+			}
+			alias := item.service.Name + "." + item.service.Type
+			r.mu.RLock()
+			existing, existingSerial, found, _ := r.observeLinkLocked(item.service.Endpoint, alias)
+			r.mu.RUnlock()
+			if found && existing.State == "offline" {
+				r.disconnectStale(ctx, existingSerial)
+			}
+			operationID, opErr := r.beginNetworkAction(ctx, actorID, deviceID, item.link.id, "device.link.connect")
+			if opErr != nil {
+				return false, len(services), len(candidates), opErr
+			}
+			connectCtx, connectCancel := context.WithTimeout(ctx, min(r.timeout, 6*time.Second))
+			result, connErr := r.client.Connect(connectCtx, item.service.Endpoint)
+			connectCancel()
+			if connErr != nil {
+				if errors.Is(connErr, adb.ErrConnectRejected) {
+					_, _ = r.db.ExecContext(context.WithoutCancel(ctx), `UPDATE operation_records SET status='failed',result_code='DEVICE_DISCONNECTED',finished_at=? WHERE id=?`, time.Now().UTC().UnixMilli(), operationID)
+				}
+				continue
+			}
+			prefix := "connected to "
+			if strings.HasPrefix(strings.ToLower(result), "already connected to ") {
+				prefix = "already connected to "
+			}
+			connectedSerial := result[len(prefix):]
+			if validateLink(LinkRequest{Kind: "wifi", Endpoint: connectedSerial}) != nil {
+				continue
+			}
+			_, _ = r.db.ExecContext(context.WithoutCancel(ctx), `UPDATE operation_records SET status='succeeded',result_code='OK',finished_at=? WHERE id=?`, time.Now().UTC().UnixMilli(), operationID)
+			observed, matchedSerial, waitErr := r.waitForLinkReady(ctx, connectedSerial, alias, min(r.timeout, 3*time.Second))
+			if waitErr != nil {
+				return false, len(services), len(candidates), waitErr
+			}
+			if observed.State == "unauthorized" || observed.State == "authorizing" {
+				return false, len(services), len(candidates), &Error{Code: "DEVICE_UNAUTHORIZED", Message: "请在手机上允许调试连接后再刷新", Status: 503}
+			}
+			if observed.State != "device" || observed.TransportID == 0 {
+				continue
+			}
+			err = r.verifyAndRelocateWireless(ctx, actorID, deviceID, item.link.id, item.service.Endpoint, matchedSerial, expected, true)
+			if err == nil {
+				return true, len(services), len(candidates), nil
+			}
+			var devErr *Error
+			if errors.As(err, &devErr) && devErr.Code == "IDENTITY_CONFLICT" {
+				conflictErr = err
+				continue
+			}
+			return false, len(services), len(candidates), err
+		}
+	}
+	if conflictErr != nil {
+		return false, len(services), len(candidates), conflictErr
+	}
+	return false, len(services), len(candidates), nil
+}
+
+func matchWifiLinkForService(wifiLinks []refreshLink, service adb.MDNSService, expected Evidence) (refreshLink, bool) {
+	link, tier := matchWifiLinkTier(wifiLinks, service, expected)
+	return link, tier > 0
+}
+
+// matchWifiLinkTier returns 1 when the mDNS service name, exact endpoint, or
+// Android wireless-debugging serial prefix matches; 2 when only the host IP
+// matches a saved Wi-Fi link; and 0 otherwise.
+func matchWifiLinkTier(wifiLinks []refreshLink, service adb.MDNSService, expected Evidence) (refreshLink, int) {
+	alias := service.Name + "." + service.Type
+	for _, link := range wifiLinks {
+		if link.endpoint == service.Endpoint || strings.TrimSuffix(link.serial, ".") == alias {
+			return link, 1
+		}
+	}
+	if expected.Serial != "" && len(wifiLinks) > 0 && (service.Name == "adb-"+expected.Serial || strings.HasPrefix(service.Name, "adb-"+expected.Serial+"-")) {
+		return wifiLinks[0], 1
+	}
+	serviceHost, _, err := net.SplitHostPort(service.Endpoint)
+	if err != nil || serviceHost == "" {
+		return refreshLink{}, 0
+	}
+	for _, link := range wifiLinks {
+		linkHost, _, hostErr := net.SplitHostPort(link.endpoint)
+		if hostErr == nil && linkHost == serviceHost {
+			return link, 2
+		}
+	}
+	return refreshLink{}, 0
+}
+
+func (r *Registry) verifyAndRelocateWireless(ctx context.Context, actorID, deviceID, linkID, newEndpoint, observedSerial string, expected Evidence, disconnectOnMismatch bool) error {
+	if err := validateLink(LinkRequest{Kind: "wifi", Endpoint: newEndpoint}); err != nil {
+		return err
+	}
+	r.mutations.Lock()
+	defer r.mutations.Unlock()
+	r.mu.RLock()
+	observed, _, found, ambiguous := r.observeLinkLocked(observedSerial, newEndpoint)
+	epoch, version := r.epoch, r.version
+	usable := r.ready && found && !ambiguous && observed.State == "device" && observed.TransportID != 0
+	r.mu.RUnlock()
+	if !usable {
+		return &Error{Code: "DEVICE_DISCONNECTED", Message: "链路尚未连接或手机尚未授权", Status: 503}
+	}
+	probeCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(epoch, cancel)
+	defer func() { stop(); cancel() }()
+	actual, err := r.probe(probeCtx, observed.TransportID)
+	if err != nil {
+		return err
+	}
+	if !expected.SameHardware(actual) {
+		if disconnectOnMismatch {
+			r.disconnectStale(context.WithoutCancel(ctx), observed.Serial)
+		}
+		return &Error{Code: "IDENTITY_CONFLICT", Message: "设备身份冲突；请关联正确设备，不创建第二个可分配对象", Status: 409}
+	}
+	screen, displayErr := r.readDisplay(probeCtx, actual.Serial, observed.TransportID)
+	if displayErr != nil {
+		r.logger.Error("device_display_info_failed", "deviceId", deviceID, "linkId", linkID, "code", "DISPLAY_INFO_UNAVAILABLE", "cause", diagnostics.Cause(displayErr))
+		if probeCtx.Err() != nil {
+			return probeCtx.Err()
+		}
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var currentEndpoint string
+	if err = tx.QueryRowContext(ctx, `SELECT endpoint FROM device_links WHERE id=? AND device_id=?`, linkID, deviceID).Scan(&currentEndpoint); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return &Error{Code: "LINK_NOT_FOUND", Message: "设备链路不存在", Status: 404}
+		}
+		return err
+	}
+	if newEndpoint != currentEndpoint {
+		if err = unusedEndpoint(ctx, tx, newEndpoint); err != nil {
+			return err
+		}
+	}
+	encoded, err := json.Marshal(actual)
+	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE device_links SET endpoint=?,observed_serial=?,identity_evidence=?,enabled=1,last_seen_at=? WHERE id=? AND device_id=?`, newEndpoint, observed.Serial, string(encoded), time.Now().UTC().UnixMilli(), linkID, deviceID); err != nil {
+		return err
+	}
+	if displayErr == nil {
+		if err = saveScreenGeometry(ctx, tx, deviceID, screen); err != nil {
+			return err
+		}
+	}
+	if err = record(ctx, tx, actorID, deviceID, linkID, "device.link.verify"); err != nil {
+		return err
+	}
+	r.mu.RLock()
+	current := r.ready && r.version == version && epoch.Err() == nil
+	r.mu.RUnlock()
+	if !current {
+		return &Error{Code: "DEVICE_DISCONNECTED", Message: "身份核验期间设备连接发生变化，请重新核验", Status: 503}
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	if old := r.live[linkID]; old != nil {
+		old.cancel()
+		delete(r.live, linkID)
+	}
+	if r.ready && r.version == version && epoch.Err() == nil {
+		if displayErr != nil {
+			r.issues[linkID] = "读取屏幕尺寸失败"
+		} else {
+			delete(r.issues, linkID)
+		}
+	}
+	r.mu.Unlock()
+	r.changed(deviceID)
 	return nil
 }
 

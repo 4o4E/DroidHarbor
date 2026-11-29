@@ -188,8 +188,39 @@ func TestConnectRejectsBusinessFailureAfterOKAY(t *testing.T) {
 		}
 		writeTestResponse(t, conn, "unable to connect to 192.0.2.10:5555")
 	})
-	if _, err := client.Connect(context.Background(), "192.0.2.10:5555"); err == nil {
-		t.Fatal("expected semantic connect failure")
+	_, err := client.Connect(context.Background(), "192.0.2.10:5555")
+	if !errors.Is(err, ErrConnectRejected) {
+		t.Fatalf("connect error = %v, want ErrConnectRejected", err)
+	}
+}
+
+func TestDisconnectTargetsSingleEndpointAndRejectsWildcard(t *testing.T) {
+	client := testClient(t, func(conn net.Conn) {
+		if service := readTestService(t, conn); service != "host:disconnect:192.0.2.10:5555" {
+			t.Errorf("service = %q", service)
+			return
+		}
+		writeTestResponse(t, conn, "disconnected 192.0.2.10:5555")
+	})
+	if _, err := client.Disconnect(context.Background(), ""); err == nil {
+		t.Fatal("empty disconnect target must be rejected")
+	}
+	if _, err := client.Disconnect(context.Background(), "phone._adb-tls-pairing._tcp"); err == nil {
+		t.Fatal("pairing mDNS serial must be rejected for disconnect")
+	}
+	result, err := client.Disconnect(context.Background(), "192.0.2.10:5555")
+	if err != nil || result != "disconnected 192.0.2.10:5555" {
+		t.Fatalf("disconnect = %q, %v", result, err)
+	}
+	notFoundClient := testClient(t, func(conn net.Conn) {
+		if service := readTestService(t, conn); service != "host:disconnect:phone._adb-tls-connect._tcp" {
+			t.Errorf("service = %q", service)
+			return
+		}
+		writeTestResponse(t, conn, "error: no such device 'phone._adb-tls-connect._tcp'")
+	})
+	if _, err := notFoundClient.Disconnect(context.Background(), "phone._adb-tls-connect._tcp"); !errors.Is(err, ErrNotConnected) {
+		t.Fatalf("missing target disconnect error = %v, want ErrNotConnected", err)
 	}
 }
 

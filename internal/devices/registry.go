@@ -391,6 +391,30 @@ func (r *Registry) verifyInventory() {
 	}
 }
 
+func (r *Registry) observeLinkLocked(serial, endpoint string) (adb.Device, string, bool, bool) {
+	if observed, found := r.discovered[serial]; found {
+		return observed, serial, true, r.ambiguous[serial]
+	}
+	if endpoint != "" && endpoint != serial {
+		if observed, found := r.discovered[endpoint]; found {
+			return observed, endpoint, true, r.ambiguous[endpoint]
+		}
+	}
+	return adb.Device{}, serial, false, false
+}
+
+func (r *Registry) hasDiscoveredMDNS() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for serial := range r.discovered {
+		normalized := strings.TrimSuffix(serial, ".")
+		if strings.HasSuffix(normalized, "."+adb.MDNSConnect) || strings.HasSuffix(normalized, "."+adb.MDNSLegacy) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *Registry) verifySnapshot(update inventoryUpdate) (retry bool, err error) {
 	rows, err := r.db.QueryContext(update.epoch, `SELECT id,device_id,endpoint,coalesce(observed_serial,endpoint),identity_evidence,enabled FROM device_links WHERE device_id IN (SELECT id FROM devices WHERE removed_at IS NULL) ORDER BY id`)
 	if err != nil {
@@ -415,8 +439,7 @@ func (r *Registry) verifySnapshot(update inventoryUpdate) (retry bool, err error
 			r.mu.Unlock()
 			return false, nil
 		}
-		observed, found := r.discovered[link.serial]
-		ambiguous := r.ambiguous[link.serial]
+		observed, matchedSerial, found, ambiguous := r.observeLinkLocked(link.serial, link.endpoint)
 		current := r.live[link.id]
 		state := "offline"
 		switch {
@@ -470,7 +493,7 @@ func (r *Registry) verifySnapshot(update inventoryUpdate) (retry bool, err error
 			}
 			r.nextLink++
 			linkCtx, cancel := context.WithCancel(update.epoch)
-			current = &liveLink{link: leases.Link{DeviceID: link.deviceID, LinkID: link.id, TransportID: observed.TransportID, Generation: r.nextLink}, serial: link.serial, evidence: actual, ctx: linkCtx, cancel: cancel, displayPending: true}
+			current = &liveLink{link: leases.Link{DeviceID: link.deviceID, LinkID: link.id, TransportID: observed.TransportID, Generation: r.nextLink}, serial: matchedSerial, evidence: actual, ctx: linkCtx, cancel: cancel, displayPending: true}
 			r.live[link.id] = current
 			delete(r.issues, link.id)
 			r.setLinkStateLocked(link, "online")

@@ -203,8 +203,8 @@ func (r *Registry) List(ctx context.Context, admin bool) ([]View, bool, error) {
 	for _, link := range links {
 		view, serial, deviceID := link.view, link.serial, link.deviceID
 		view.ConnectionState = "offline"
-		observed, exists := r.discovered[serial]
-		if ready && exists && !r.ambiguous[serial] {
+		observed, _, exists, ambiguous := r.observeLinkLocked(serial, view.Endpoint)
+		if ready && exists && !ambiguous {
 			switch observed.State {
 			case "device":
 				view.ConnectionState = "online"

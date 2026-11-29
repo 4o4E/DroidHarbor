@@ -258,3 +258,283 @@ func TestManualRefreshRepairsOnlineDisplayMetadataWithoutInterruptingLiveLink(t 
 		t.Fatalf("missing recovered screen geometry: %dx%d", width, height)
 	}
 }
+
+func TestManualRefreshDisconnectsStaleOfflineWifiBeforeReconnecting(t *testing.T) {
+	const endpoint = "192.0.2.9:5555"
+	var disconnected bool
+	var connectCalls int
+	state := "offline"
+	registry := wirelessRegistry(t, func(request string) string {
+		switch request {
+		case "host:devices-l":
+			return endpoint + " " + state + " product:product model:Phone transport_id:9\n"
+		case "host:disconnect:" + endpoint:
+			disconnected = true
+			return "disconnected " + endpoint
+		case "host:connect:" + endpoint:
+			connectCalls++
+			if !disconnected {
+				return "already connected to " + endpoint
+			}
+			state = "device"
+			return "connected to " + endpoint
+		default:
+			t.Errorf("unexpected ADB request %q", request)
+			return ""
+		}
+	})
+	ctx := context.Background()
+	registered, err := registry.Register(ctx, "admin", Registration{DisplayName: "stale wifi", LinkRequest: LinkRequest{Kind: "wifi", Endpoint: endpoint}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(Evidence{Serial: "hardware-one", Manufacturer: "Maker", Model: "Phone", Product: "product", Android: "15", SDK: "35"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = registry.db.Exec(`UPDATE device_links SET identity_evidence=? WHERE id=?`, string(encoded), registered.LinkID); err != nil {
+		t.Fatal(err)
+	}
+	if err = registry.Refresh(ctx, "admin", registered.DeviceID); err != nil {
+		t.Fatalf("refresh failed on stale offline wifi link: %v", err)
+	}
+	if !disconnected || connectCalls != 1 {
+		t.Fatalf("expected targeted disconnect then single connect: disconnected=%t connectCalls=%d", disconnected, connectCalls)
+	}
+}
+
+func TestManualRefreshWaitsForHandshakeAfterWifiConnect(t *testing.T) {
+	const endpoint = "192.0.2.10:5555"
+	connected := false
+	readsAfterConnect := 0
+	registry := wirelessRegistry(t, func(request string) string {
+		switch request {
+		case "host:devices-l":
+			if !connected {
+				return ""
+			}
+			readsAfterConnect++
+			if readsAfterConnect == 1 {
+				return endpoint + " authorizing transport_id:10\n"
+			}
+			return endpoint + " device product:product model:Phone transport_id:10\n"
+		case "host:connect:" + endpoint:
+			connected = true
+			return "connected to " + endpoint
+		default:
+			t.Errorf("unexpected ADB request %q", request)
+			return ""
+		}
+	})
+	ctx := context.Background()
+	registered, err := registry.Register(ctx, "admin", Registration{DisplayName: "handshaking wifi", LinkRequest: LinkRequest{Kind: "wifi", Endpoint: endpoint}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = registry.Refresh(ctx, "admin", registered.DeviceID); err != nil {
+		t.Fatalf("refresh did not wait for post-connect handshake: %v", err)
+	}
+	if readsAfterConnect < 2 {
+		t.Fatalf("expected handshake poll after authorizing state, got %d reads", readsAfterConnect)
+	}
+}
+
+func TestManualRefreshTriesMultipleWifiLinksByLastSeenAndRecoversViaMDNS(t *testing.T) {
+	const deadEndpoint = "192.0.2.11:40001"
+	const newEndpoint = "192.0.2.11:49999"
+	for _, wrongPhone := range []bool{false, true} {
+		t.Run(fmt.Sprintf("wrongPhone=%t", wrongPhone), func(t *testing.T) {
+			connectedNew := false
+			disconnectedNew := false
+			registry := wirelessRegistry(t, func(request string) string {
+				switch request {
+				case "host:devices-l":
+					if connectedNew && !disconnectedNew {
+						return newEndpoint + " device product:product model:Phone transport_id:11\n"
+					}
+					return ""
+				case "host:connect:" + deadEndpoint:
+					return "unable to connect to " + deadEndpoint + ": Connection refused"
+				case "host:mdns:services":
+					return "adb-phone-1 _adb-tls-connect._tcp " + newEndpoint + "\n"
+				case "host:connect:" + newEndpoint:
+					connectedNew = true
+					return "connected to " + newEndpoint
+				case "host:disconnect:" + newEndpoint:
+					disconnectedNew = true
+					return "disconnected " + newEndpoint
+				default:
+					t.Errorf("unexpected ADB request %q", request)
+					return ""
+				}
+			})
+			ctx := context.Background()
+			registered, err := registry.Register(ctx, "admin", Registration{DisplayName: "mdns wifi", LinkRequest: LinkRequest{Kind: "wifi", Endpoint: deadEndpoint}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			expected := Evidence{Serial: "hardware-one", Manufacturer: "Maker", Model: "Phone", Product: "product", Android: "15", SDK: "35"}
+			if wrongPhone {
+				expected.Serial = "different-phone"
+			}
+			encoded, err := json.Marshal(expected)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = registry.db.Exec(`UPDATE device_links SET identity_evidence=? WHERE id=?`, string(encoded), registered.LinkID); err != nil {
+				t.Fatal(err)
+			}
+			err = registry.Refresh(ctx, "admin", registered.DeviceID)
+			var endpoint string
+			if scanErr := registry.db.QueryRow(`SELECT endpoint FROM device_links WHERE id=?`, registered.LinkID).Scan(&endpoint); scanErr != nil {
+				t.Fatal(scanErr)
+			}
+			if wrongPhone {
+				var failure *Error
+				if !errors.As(err, &failure) || failure.Code != "IDENTITY_CONFLICT" {
+					t.Fatalf("mDNS mismatch error = %v, want IDENTITY_CONFLICT", err)
+				}
+				if !disconnectedNew {
+					t.Fatal("mismatched mDNS candidate was not disconnected")
+				}
+				if endpoint != deadEndpoint {
+					t.Fatalf("mismatched mDNS candidate overwrote endpoint to %q", endpoint)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("mDNS port recovery failed: %v", err)
+				}
+				if endpoint != newEndpoint {
+					t.Fatalf("recovered endpoint = %q, want %q", endpoint, newEndpoint)
+				}
+			}
+		})
+	}
+}
+
+func TestManualRefreshTriesSecondaryWifiLinkWhenFirstFails(t *testing.T) {
+	const oldEndpoint = "192.0.2.12:40001"
+	const liveEndpoint = "192.0.2.12:5555"
+	connectedLive := false
+	registry := wirelessRegistry(t, func(request string) string {
+		switch request {
+		case "host:devices-l":
+			if connectedLive {
+				return liveEndpoint + " device product:product model:Phone transport_id:12\n"
+			}
+			return ""
+		case "host:connect:" + oldEndpoint:
+			return "unable to connect to " + oldEndpoint
+		case "host:connect:" + liveEndpoint:
+			connectedLive = true
+			return "connected to " + liveEndpoint
+		default:
+			t.Errorf("unexpected ADB request %q", request)
+			return ""
+		}
+	})
+	ctx := context.Background()
+	first, err := registry.Register(ctx, "admin", Registration{DisplayName: "dual wifi", LinkRequest: LinkRequest{Kind: "wifi", Endpoint: oldEndpoint}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := registry.AddLink(ctx, "admin", first.DeviceID, LinkRequest{Kind: "wifi", Endpoint: liveEndpoint})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = registry.db.Exec(`UPDATE device_links SET last_seen_at=100 WHERE id=?`, first.LinkID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = registry.db.Exec(`UPDATE device_links SET last_seen_at=50 WHERE id=?`, second.LinkID); err != nil {
+		t.Fatal(err)
+	}
+	if err = registry.Refresh(ctx, "admin", first.DeviceID); err != nil {
+		t.Fatalf("refresh did not fall through to second saved Wi-Fi link: %v", err)
+	}
+	if !connectedLive {
+		t.Fatal("secondary saved Wi-Fi link was never connected")
+	}
+}
+
+func TestManualRefreshRelocatesToAlreadyConnectedWifiEndpointWithSameHardware(t *testing.T) {
+	const oldEndpoint = "192.0.2.50:5555"
+	const newEndpoint = "192.0.2.130:5555"
+	registry := wirelessRegistry(t, func(request string) string {
+		switch request {
+		case "host:devices-l":
+			return newEndpoint + " device product:OP model:Phone device:product transport_id:26\n"
+		default:
+			t.Errorf("unexpected ADB request %q (should match already-connected transport without connecting dead IP)", request)
+			return ""
+		}
+	})
+	ctx := context.Background()
+	registered, err := registry.Register(ctx, "admin", Registration{DisplayName: "dhcp wifi", LinkRequest: LinkRequest{Kind: "wifi", Endpoint: oldEndpoint}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(Evidence{Serial: "hardware-one", Manufacturer: "Maker", Model: "Phone", Product: "product", Android: "15", SDK: "35"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = registry.db.Exec(`UPDATE device_links SET identity_evidence=? WHERE id=?`, string(encoded), registered.LinkID); err != nil {
+		t.Fatal(err)
+	}
+	if err = registry.Refresh(ctx, "admin", registered.DeviceID); err != nil {
+		t.Fatalf("refresh did not relocate to already-connected Wi-Fi endpoint: %v", err)
+	}
+	var endpoint, serial string
+	if err = registry.db.QueryRow(`SELECT endpoint,coalesce(observed_serial,'') FROM device_links WHERE id=?`, registered.LinkID).Scan(&endpoint, &serial); err != nil {
+		t.Fatal(err)
+	}
+	if endpoint != newEndpoint || serial != newEndpoint {
+		t.Fatalf("relocated link = %q/%q, want %q", endpoint, serial, newEndpoint)
+	}
+}
+
+func TestManualRefreshRecoversViaMDNSWhenBothIPAndPortChangedBySerialPrefix(t *testing.T) {
+	const deadEndpoint = "192.0.2.50:40001"
+	const newEndpoint = "192.0.2.99:49999"
+	connectedNew := false
+	registry := wirelessRegistry(t, func(request string) string {
+		switch request {
+		case "host:devices-l":
+			if connectedNew {
+				return newEndpoint + " device product:product model:Phone device:product transport_id:27\n"
+			}
+			return ""
+		case "host:connect:" + deadEndpoint:
+			return "unable to connect to " + deadEndpoint
+		case "host:mdns:services":
+			return "adb-hardware-one-abc123 _adb-tls-connect._tcp " + newEndpoint + "\n"
+		case "host:connect:" + newEndpoint:
+			connectedNew = true
+			return "connected to " + newEndpoint
+		default:
+			t.Errorf("unexpected ADB request %q", request)
+			return ""
+		}
+	})
+	ctx := context.Background()
+	registered, err := registry.Register(ctx, "admin", Registration{DisplayName: "dhcp mdns", LinkRequest: LinkRequest{Kind: "wifi", Endpoint: deadEndpoint}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(Evidence{Serial: "hardware-one", Manufacturer: "Maker", Model: "Phone", Product: "product", Android: "15", SDK: "35"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = registry.db.Exec(`UPDATE device_links SET identity_evidence=? WHERE id=?`, string(encoded), registered.LinkID); err != nil {
+		t.Fatal(err)
+	}
+	if err = registry.Refresh(ctx, "admin", registered.DeviceID); err != nil {
+		t.Fatalf("refresh did not recover changed IP+port via serial-prefixed mDNS: %v", err)
+	}
+	var endpoint string
+	if err = registry.db.QueryRow(`SELECT endpoint FROM device_links WHERE id=?`, registered.LinkID).Scan(&endpoint); err != nil {
+		t.Fatal(err)
+	}
+	if endpoint != newEndpoint {
+		t.Fatalf("recovered endpoint = %q, want %q", endpoint, newEndpoint)
+	}
+}

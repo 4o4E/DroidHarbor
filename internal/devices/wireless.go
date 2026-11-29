@@ -12,6 +12,8 @@ import (
 
 // ScanWireless reads the ADB server's LAN, not the browser's or platform
 // container's interfaces. An advertisement is routing data, not hardware identity.
+// Only already-registered endpoints or currently online mDNS aliases are filtered
+// out, so a phone whose wireless debugging port changed remains discoverable.
 func (r *Registry) ScanWireless(ctx context.Context) ([]adb.MDNSService, error) {
 	services, err := r.wirelessServices(ctx)
 	if err != nil {
@@ -21,10 +23,19 @@ func (r *Registry) ScanWireless(ctx context.Context) ([]adb.MDNSService, error) 
 	if err != nil {
 		return nil, err
 	}
+	r.mu.RLock()
+	liveSerials := make(map[string]bool, len(r.live))
+	for _, current := range r.live {
+		if current.ctx.Err() == nil {
+			liveSerials[current.serial] = true
+			liveSerials[strings.TrimSuffix(current.serial, ".")] = true
+		}
+	}
+	r.mu.RUnlock()
 	result := services[:0]
 	for _, service := range services {
 		serial := service.Name + "." + service.Type
-		if registered[service.Endpoint] || registered[serial] || registered[serial+"."] {
+		if registered[service.Endpoint] || liveSerials[serial] || liveSerials[serial+"."] {
 			continue
 		}
 		result = append(result, service)
@@ -102,6 +113,10 @@ func (r *Registry) ConnectWireless(ctx context.Context, actorID string, service 
 		return nil, err
 	}
 	if _, err := r.client.Connect(ctx, service.Endpoint); err != nil {
+		if errors.Is(err, adb.ErrConnectRejected) {
+			_, _ = r.db.ExecContext(context.WithoutCancel(ctx), `UPDATE operation_records SET status='failed',result_code='DEVICE_DISCONNECTED',finished_at=? WHERE id=?`, time.Now().UTC().UnixMilli(), operationID)
+			return nil, &Error{Code: "DEVICE_DISCONNECTED", Message: "无法连接该无线地址，请检查手机无线调试是否开启且与 ADB Server 同网", Status: 503, Cause: err}
+		}
 		return nil, unknownAction(err)
 	}
 	if err := r.finishWirelessAction(ctx, operationID); err != nil {
