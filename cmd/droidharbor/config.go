@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"droidharbor/internal/devices"
 	"droidharbor/internal/identity"
 	"droidharbor/internal/service"
 	"droidharbor/internal/transfers"
@@ -81,6 +82,10 @@ func loadServeOptions(path string) (serveOptions, error) {
 	options.adminToken = values["DROIDHARBOR_ADMIN_TOKEN"]
 	options.listen = get("DROIDHARBOR_LISTEN", "0.0.0.0:8080")
 	options.adbAddress = get("DROIDHARBOR_ADB_SERVER", "127.0.0.1:5037")
+	options.tcpDiscovery, err = devices.NewTCPDiscovery(get("DROIDHARBOR_ADB_SCAN_CIDRS", ""))
+	if err != nil {
+		return options, fmt.Errorf("DROIDHARBOR_ADB_SCAN_CIDRS: %w", err)
+	}
 	options.rtcListen = get("DROIDHARBOR_RTC_LISTEN", "0.0.0.0:8081")
 	options.rtcAdvertisedIP = strings.TrimSpace(get("DROIDHARBOR_RTC_ADVERTISED_IP", ""))
 	options.transferTempDir = localPath("DROIDHARBOR_TRANSFER_TEMP_DIR", "data/transfers")
@@ -141,6 +146,8 @@ func initializeServeEnv(path string) ([]byte, error) {
 DROIDHARBOR_ADMIN_TOKEN=%s
 DROIDHARBOR_LISTEN=0.0.0.0:8080
 DROIDHARBOR_ADB_SERVER=127.0.0.1:5037
+# 可选：以逗号分隔设备所在的 IPv4 网段，点击扫描时逐个探测 TCP 5555。
+DROIDHARBOR_ADB_SCAN_CIDRS=
 DROIDHARBOR_RTC_LISTEN=0.0.0.0:8081
 # 媒体地址默认自动协商；仅特殊网络需要显式覆盖。
 DROIDHARBOR_RTC_ADVERTISED_IP=

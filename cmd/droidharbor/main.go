@@ -92,6 +92,7 @@ type serveOptions struct {
 	sessionTTL                                                         time.Duration
 	adbAddress                                                         string
 	adbTimeout                                                         time.Duration
+	tcpDiscovery                                                       *devices.TCPDiscovery
 	scrcpyServer, rtcListen, rtcAdvertisedIP, transferTempDir, logFile string
 	logLevel                                                           string
 	cacheDir                                                           string
@@ -325,6 +326,7 @@ func runServe(ctx context.Context, ready func(), options serveOptions) (runErr e
 		DB: db, Admin: credential, SessionTTL: options.sessionTTL, Logger: logger,
 		Leases: manager, Devices: registry, Connections: tunnels, Events: stateEvents, Previews: previewManager,
 		ADB: adbClient, Media: mediaManager, Transfers: transferManager, Cache: cache,
+		TCPDiscovery: options.tcpDiscovery,
 	}
 	server := &http.Server{
 		Addr:              options.listen,

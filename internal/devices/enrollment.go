@@ -288,12 +288,7 @@ func (r *Registry) connectLink(ctx context.Context, actorID, deviceID, linkID st
 		}
 		return false, "", unknownAction(err)
 	}
-	alreadyConnected := strings.HasPrefix(strings.ToLower(result), "already connected to ")
-	prefix := "connected to "
-	if alreadyConnected {
-		prefix = "already connected to "
-	}
-	serial := result[len(prefix):]
+	serial, alreadyConnected := connectedTarget(result)
 	if err = validateLink(LinkRequest{Kind: "wifi", Endpoint: serial}); err != nil {
 		return false, "", &Error{Code: "ADB_RESULT_UNKNOWN", Message: "连接请求已发送，但无法确认返回的设备地址", Status: 502}
 	}
@@ -339,15 +334,13 @@ func (r *Registry) connectLink(ctx context.Context, actorID, deviceID, linkID st
 }
 
 func (r *Registry) Verify(ctx context.Context, actorID, deviceID, linkID string) (Evidence, error) {
-	r.mutations.Lock()
-	defer r.mutations.Unlock()
 	link, _, err := r.registered(ctx, deviceID, linkID)
 	if err != nil {
 		return Evidence{}, err
 	}
 	r.mu.RLock()
 	observed, _, found, ambiguous := r.observeLinkLocked(link.serial, link.endpoint)
-	epoch, version := r.epoch, r.version
+	epoch := r.epoch
 	usable := r.ready && found && !ambiguous && observed.State == "device" && observed.TransportID != 0
 	r.mu.RUnlock()
 	if !usable {
@@ -366,6 +359,15 @@ func (r *Registry) Verify(ctx context.Context, actorID, deviceID, linkID string)
 		if probeCtx.Err() != nil {
 			return Evidence{}, probeCtx.Err()
 		}
+	}
+	r.mutations.Lock()
+	defer r.mutations.Unlock()
+	currentLink, _, err := r.registered(ctx, deviceID, linkID)
+	if err != nil {
+		return Evidence{}, err
+	}
+	if currentLink != link {
+		return Evidence{}, &Error{Code: "DEVICE_STATE_CHANGED", Message: "身份核验期间登记链路已变化，请重新刷新", Status: 409}
 	}
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -411,7 +413,7 @@ func (r *Registry) Verify(ctx context.Context, actorID, deviceID, linkID string)
 		return Evidence{}, err
 	}
 	r.mu.RLock()
-	current := r.ready && r.version == version && epoch.Err() == nil
+	current := r.verifiedTransportCurrentLocked(epoch, observed)
 	r.mu.RUnlock()
 	if !current {
 		return Evidence{}, &Error{Code: "DEVICE_DISCONNECTED", Message: "身份核验期间设备连接发生变化，请重新核验", Status: 503}
@@ -420,7 +422,7 @@ func (r *Registry) Verify(ctx context.Context, actorID, deviceID, linkID string)
 		return Evidence{}, err
 	}
 	r.mu.Lock()
-	if r.ready && r.version == version && epoch.Err() == nil {
+	if r.verifiedTransportCurrentLocked(epoch, observed) {
 		if displayErr != nil {
 			r.issues[linkID] = "读取屏幕尺寸失败"
 		} else {
@@ -430,6 +432,14 @@ func (r *Registry) Verify(ctx context.Context, actorID, deviceID, linkID string)
 	r.mu.Unlock()
 	r.changed(deviceID)
 	return evidence, nil
+}
+
+// Network probes run outside the registry write lock. Only the same live
+// transport from an intact tracker generation may commit the verified identity.
+func (r *Registry) verifiedTransportCurrentLocked(epoch context.Context, observed adb.Device) bool {
+	current, found := r.discovered[observed.Serial]
+	return r.ready && epoch.Err() == nil && found && !r.ambiguous[observed.Serial] &&
+		current.State == "device" && current.TransportID == observed.TransportID
 }
 
 type refreshLink struct {
@@ -574,14 +584,16 @@ func (r *Registry) syncInventoryForRefresh(ctx context.Context) error {
 
 func (r *Registry) waitForLinkReady(ctx context.Context, serial, endpoint string, maxWait time.Duration) (adb.Device, string, error) {
 	pollInterval := min(150*time.Millisecond, max(r.timeout/10, 10*time.Millisecond))
-	deadline := time.Now().Add(maxWait)
+	pollCtx, stop := context.WithTimeout(ctx, maxWait)
+	defer stop()
+	pollDeadline, _ := pollCtx.Deadline()
 	var last adb.Device
 	var lastSerial string
 	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
 			timer := time.NewTimer(pollInterval)
 			select {
-			case <-ctx.Done():
+			case <-pollCtx.Done():
 				timer.Stop()
 				return last, lastSerial, ctx.Err()
 			case <-timer.C:
@@ -592,10 +604,12 @@ func (r *Registry) waitForLinkReady(ctx context.Context, serial, endpoint string
 		ready := r.ready
 		r.mu.RUnlock()
 		if attempt == 0 || !ready || !found || ambiguous || observed.State != "device" || observed.TransportID == 0 {
-			syncCtx, syncCancel := context.WithTimeout(ctx, r.timeout)
-			err := r.syncInventoryForRefresh(syncCtx)
-			syncCancel()
+			err := r.syncInventoryForRefresh(pollCtx)
 			if err != nil {
+				// Finishing this route's handshake window is not an ADB-wide failure.
+				if ctx.Err() == nil && !time.Now().Before(pollDeadline) {
+					return last, lastSerial, nil
+				}
 				return last, lastSerial, err
 			}
 			r.mu.RLock()
@@ -603,17 +617,11 @@ func (r *Registry) waitForLinkReady(ctx context.Context, serial, endpoint string
 			ready = r.ready
 			r.mu.RUnlock()
 		}
-		if found {
+		if ready && found && !ambiguous {
 			last, lastSerial = observed, matched
-		}
-		if ready && found && !ambiguous && observed.State == "device" && observed.TransportID != 0 {
-			return observed, matched, nil
-		}
-		if found && observed.State == "unauthorized" {
-			return observed, matched, nil
-		}
-		if time.Now().After(deadline) {
-			return last, lastSerial, nil
+			if (observed.State == "device" && observed.TransportID != 0) || observed.State == "unauthorized" {
+				return last, lastSerial, nil
+			}
 		}
 	}
 }
@@ -632,22 +640,22 @@ func (r *Registry) disconnectStale(ctx context.Context, target string) {
 func (r *Registry) reconnectWireless(ctx context.Context, actorID, deviceID string, wifiLinks []refreshLink, expected *Evidence) error {
 	var unregisteredWifi int
 	if expected != nil {
-		matched, candidates, err := r.tryDiscoveredWireless(ctx, actorID, deviceID, wifiLinks, *expected)
+		// A slow speculative candidate must not consume the budget for a known address.
+		preflightCtx, stop := context.WithTimeout(ctx, min(r.timeout, time.Second))
+		matched, candidates, err := r.tryDiscoveredWireless(preflightCtx, actorID, deviceID, wifiLinks, *expected)
 		unregisteredWifi = candidates
+		if err == nil && !matched && r.hasDiscoveredMDNS() {
+			matched, err = r.tryDiscoveredMDNS(preflightCtx, actorID, deviceID, wifiLinks, *expected)
+		}
+		stop()
 		if err != nil {
-			return err
+			if ctx.Err() != nil || !errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
+			r.logger.Warn("device_wireless_preflight_timed_out", "deviceId", deviceID)
 		}
 		if matched {
 			return nil
-		}
-		if r.hasDiscoveredMDNS() {
-			matched, err = r.tryDiscoveredMDNS(ctx, actorID, deviceID, wifiLinks, *expected)
-			if err != nil {
-				return err
-			}
-			if matched {
-				return nil
-			}
 		}
 	}
 	var lastErr error
@@ -773,11 +781,9 @@ func (r *Registry) tryDiscoveredWireless(ctx context.Context, actorID, deviceID 
 		if err == nil {
 			return true, len(candidates), nil
 		}
-		var devErr *Error
-		if errors.As(err, &devErr) && devErr.Code == "IDENTITY_CONFLICT" {
-			continue
+		if ctx.Err() != nil || !r.skipWirelessCandidate(deviceID, err) {
+			return false, len(candidates), err
 		}
-		return false, len(candidates), err
 	}
 	return false, len(candidates), nil
 }
@@ -809,13 +815,27 @@ func (r *Registry) tryDiscoveredMDNS(ctx context.Context, actorID, deviceID stri
 		if err == nil {
 			return true, nil
 		}
-		var devErr *Error
-		if errors.As(err, &devErr) && devErr.Code == "IDENTITY_CONFLICT" {
-			continue
+		if ctx.Err() != nil || !r.skipWirelessCandidate(deviceID, err) {
+			return false, err
 		}
-		return false, err
 	}
 	return false, nil
+}
+
+func (r *Registry) skipWirelessCandidate(deviceID string, err error) bool {
+	var failure *Error
+	if !errors.As(err, &failure) {
+		return false
+	}
+	switch failure.Code {
+	case "IDENTITY_CONFLICT":
+		return true
+	case "IDENTITY_UNAVAILABLE", "DEVICE_DISCONNECTED":
+		r.logger.Warn("device_wireless_candidate_unavailable", "deviceId", deviceID, "cause", diagnostics.Cause(err))
+		return true
+	default:
+		return false
+	}
 }
 
 func (r *Registry) reconnectViaMDNS(ctx context.Context, actorID, deviceID string, wifiLinks []refreshLink, expected Evidence) (bool, int, int, error) {
@@ -877,11 +897,7 @@ func (r *Registry) reconnectViaMDNS(ctx context.Context, actorID, deviceID strin
 				}
 				continue
 			}
-			prefix := "connected to "
-			if strings.HasPrefix(strings.ToLower(result), "already connected to ") {
-				prefix = "already connected to "
-			}
-			connectedSerial := result[len(prefix):]
+			connectedSerial, alreadyConnected := connectedTarget(result)
 			if validateLink(LinkRequest{Kind: "wifi", Endpoint: connectedSerial}) != nil {
 				continue
 			}
@@ -896,7 +912,7 @@ func (r *Registry) reconnectViaMDNS(ctx context.Context, actorID, deviceID strin
 			if observed.State != "device" || observed.TransportID == 0 {
 				continue
 			}
-			err = r.verifyAndRelocateWireless(ctx, actorID, deviceID, item.link.id, item.service.Endpoint, matchedSerial, expected, true)
+			err = r.verifyAndRelocateWireless(ctx, actorID, deviceID, item.link.id, item.service.Endpoint, matchedSerial, expected, !alreadyConnected)
 			if err == nil {
 				return true, len(services), len(candidates), nil
 			}
@@ -949,11 +965,13 @@ func (r *Registry) verifyAndRelocateWireless(ctx context.Context, actorID, devic
 	if err := validateLink(LinkRequest{Kind: "wifi", Endpoint: newEndpoint}); err != nil {
 		return err
 	}
-	r.mutations.Lock()
-	defer r.mutations.Unlock()
+	link, _, err := r.registered(ctx, deviceID, linkID)
+	if err != nil {
+		return err
+	}
 	r.mu.RLock()
 	observed, _, found, ambiguous := r.observeLinkLocked(observedSerial, newEndpoint)
-	epoch, version := r.epoch, r.version
+	epoch := r.epoch
 	usable := r.ready && found && !ambiguous && observed.State == "device" && observed.TransportID != 0
 	r.mu.RUnlock()
 	if !usable {
@@ -968,7 +986,12 @@ func (r *Registry) verifyAndRelocateWireless(ctx context.Context, actorID, devic
 	}
 	if !expected.SameHardware(actual) {
 		if disconnectOnMismatch {
-			r.disconnectStale(context.WithoutCancel(ctx), observed.Serial)
+			r.mu.RLock()
+			current := r.verifiedTransportCurrentLocked(epoch, observed)
+			r.mu.RUnlock()
+			if current {
+				r.disconnectStale(context.WithoutCancel(ctx), observed.Serial)
+			}
 		}
 		return &Error{Code: "IDENTITY_CONFLICT", Message: "设备身份冲突；请关联正确设备，不创建第二个可分配对象", Status: 409}
 	}
@@ -979,19 +1002,21 @@ func (r *Registry) verifyAndRelocateWireless(ctx context.Context, actorID, devic
 			return probeCtx.Err()
 		}
 	}
+	r.mutations.Lock()
+	defer r.mutations.Unlock()
+	currentLink, _, err := r.registered(ctx, deviceID, linkID)
+	if err != nil {
+		return err
+	}
+	if currentLink != link {
+		return &Error{Code: "DEVICE_STATE_CHANGED", Message: "身份核验期间登记链路已变化，请重新刷新", Status: 409}
+	}
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	var currentEndpoint string
-	if err = tx.QueryRowContext(ctx, `SELECT endpoint FROM device_links WHERE id=? AND device_id=?`, linkID, deviceID).Scan(&currentEndpoint); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return &Error{Code: "LINK_NOT_FOUND", Message: "设备链路不存在", Status: 404}
-		}
-		return err
-	}
-	if newEndpoint != currentEndpoint {
+	if newEndpoint != link.endpoint {
 		if err = unusedEndpoint(ctx, tx, newEndpoint); err != nil {
 			return err
 		}
@@ -1012,7 +1037,7 @@ func (r *Registry) verifyAndRelocateWireless(ctx context.Context, actorID, devic
 		return err
 	}
 	r.mu.RLock()
-	current := r.ready && r.version == version && epoch.Err() == nil
+	current := r.verifiedTransportCurrentLocked(epoch, observed)
 	r.mu.RUnlock()
 	if !current {
 		return &Error{Code: "DEVICE_DISCONNECTED", Message: "身份核验期间设备连接发生变化，请重新核验", Status: 503}
@@ -1025,7 +1050,7 @@ func (r *Registry) verifyAndRelocateWireless(ctx context.Context, actorID, devic
 		old.cancel()
 		delete(r.live, linkID)
 	}
-	if r.ready && r.version == version && epoch.Err() == nil {
+	if r.verifiedTransportCurrentLocked(epoch, observed) {
 		if displayErr != nil {
 			r.issues[linkID] = "读取屏幕尺寸失败"
 		} else {

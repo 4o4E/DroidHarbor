@@ -37,6 +37,42 @@ func (s *Server) connectWirelessDevice(w http.ResponseWriter, r *http.Request) {
 	s.json(w, http.StatusOK, map[string]any{"devices": found})
 }
 
+func (s *Server) discoverTCPDevices(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authorize(w, r, true); !ok {
+		return
+	}
+	if !s.decode(w, r, &struct{}{}, true) {
+		return
+	}
+	candidates, err := s.Devices.ScanTCP(r.Context(), s.TCPDiscovery)
+	if err != nil {
+		s.domainError(w, r, err)
+		return
+	}
+	s.Logger.Info("wireless_adb_tcp_scan_completed", "requestId", r.Context().Value(requestKey{}), "candidates", len(candidates))
+	s.json(w, http.StatusOK, map[string]any{"configured": s.TCPDiscovery != nil, "candidates": candidates})
+}
+
+func (s *Server) connectTCPDevice(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.authorize(w, r, true)
+	if !ok {
+		return
+	}
+	var body struct {
+		Endpoint string `json:"endpoint"`
+	}
+	if !s.decode(w, r, &body, false) {
+		return
+	}
+	found, err := s.Devices.ConnectTCP(r.Context(), actor, body.Endpoint, s.TCPDiscovery)
+	if err != nil {
+		s.domainError(w, r, err)
+		return
+	}
+	s.Logger.Info("wireless_adb_connected", "requestId", r.Context().Value(requestKey{}), "actorId", actor)
+	s.json(w, http.StatusOK, map[string]any{"devices": found})
+}
+
 func (s *Server) pairWirelessDevice(w http.ResponseWriter, r *http.Request) {
 	actor, ok := s.authorize(w, r, true)
 	if !ok {

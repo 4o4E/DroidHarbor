@@ -18,6 +18,7 @@ services:
       DROIDHARBOR_DATABASE: /var/lib/droidharbor/droidharbor.db
       DROIDHARBOR_LISTEN: 0.0.0.0:8080
       DROIDHARBOR_ADB_SERVER: adb:5037
+      # DROIDHARBOR_ADB_SCAN_CIDRS 由平台 .env 提供；平台容器须能访问这些设备网段。
       DROIDHARBOR_RTC_LISTEN: 0.0.0.0:${DH_RTC_PORT:?set shared UDP port}
       DROIDHARBOR_RTC_ADVERTISED_IP: ${DH_RTC_ADVERTISED_IP:?set browser-reachable IPv4}
       DROIDHARBOR_TRANSFER_TEMP_DIR: /var/lib/droidharbor/transfers

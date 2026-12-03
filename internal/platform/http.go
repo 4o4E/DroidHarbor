@@ -32,19 +32,20 @@ import (
 const sessionCookie = "droidharbor_admin"
 
 type Server struct {
-	DB          *sql.DB
-	Admin       identity.AdminCredential
-	SessionTTL  time.Duration
-	Logger      *slog.Logger
-	ADB         *adb.Client
-	Leases      *leases.Manager
-	Devices     *devices.Registry
-	Connections *connections.Manager
-	Events      *events.Bus
-	Previews    *previews.Manager
-	Media       *media.Manager
-	Transfers   *transfers.Manager
-	Cache       *Cache
+	DB           *sql.DB
+	Admin        identity.AdminCredential
+	SessionTTL   time.Duration
+	Logger       *slog.Logger
+	ADB          *adb.Client
+	Leases       *leases.Manager
+	Devices      *devices.Registry
+	TCPDiscovery *devices.TCPDiscovery
+	Connections  *connections.Manager
+	Events       *events.Bus
+	Previews     *previews.Manager
+	Media        *media.Manager
+	Transfers    *transfers.Manager
+	Cache        *Cache
 }
 
 type requestKey struct{}
@@ -69,6 +70,8 @@ func (s *Server) Handler(static http.Handler) http.Handler {
 	mux.HandleFunc("GET /api/v1/device-discovery/wireless", s.discoverWirelessDevices)
 	mux.HandleFunc("POST /api/v1/device-discovery/wireless/connect", s.connectWirelessDevice)
 	mux.HandleFunc("POST /api/v1/device-discovery/wireless/pair", s.pairWirelessDevice)
+	mux.HandleFunc("POST /api/v1/device-discovery/tcp", s.discoverTCPDevices)
+	mux.HandleFunc("POST /api/v1/device-discovery/tcp/connect", s.connectTCPDevice)
 	mux.HandleFunc("GET /api/v1/devices", s.listDevices)
 	mux.HandleFunc("GET /api/v1/devices/{id}", s.listDevices)
 	mux.HandleFunc("GET /api/v1/devices/{id}/preview", s.devicePreview)

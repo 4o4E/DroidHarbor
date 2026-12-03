@@ -262,7 +262,73 @@ paths:
                     type: {type: string, enum: [_adb._tcp, _adb-tls-connect._tcp]}
       responses:
         '200':
-          description: 无线连接已确认，返回未登记的当前 ADB 清单
+          description: 确认目标进入 ADB 清单后返回未登记设备，授权和身份按实际状态核验
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [devices]
+                properties:
+                  devices: {type: array, items: {$ref: '#/components/schemas/DiscoveredDevice'}}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '422': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+  /api/v1/device-discovery/tcp:
+    post:
+      operationId: scanTCPDevices
+      summary: 管理员探测所有已配置设备网段的 TCP 5555
+      description: 平台逐个探测服务端配置的私有 IPv4 主机地址，重叠地址一次。同一平台同时只接受一次扫描。TCP 有响应仅为候选；扫描不发起 ADB 连接、配对或登记。
+      security: [{adminSession: []}]
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+        - $ref: '#/components/parameters/CSRFToken'
+      responses:
+        '200':
+          description: 探测结果；未配置时 configured 为 false，candidates 为空
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [configured, candidates]
+                properties:
+                  configured: {type: boolean}
+                  candidates:
+                    type: array
+                    items:
+                      type: object
+                      required: [endpoint, registered]
+                      properties:
+                        endpoint: {type: string}
+                        registered: {type: boolean}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '422': {$ref: '#/components/responses/Error'}
+  /api/v1/device-discovery/tcp/connect:
+    post:
+      operationId: connectTCPDevice
+      summary: 管理员显式连接选定的 TCP 5555 候选
+      description: 只派发到已配置范围内未登记的 IPv4 5555 地址；使用现有 ADB 连接与后续身份核验。已登记地址通过原设备刷新。
+      security: [{adminSession: []}]
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [endpoint]
+              properties:
+                endpoint: {type: string}
+      responses:
+        '200':
+          description: 确认目标进入 ADB 清单后返回未登记设备，授权和身份按实际状态核验
           content:
             application/json:
               schema:
@@ -480,7 +546,7 @@ paths:
     post:
       operationId: refreshDevice
       summary: 刷新已登记设备，必要时重连无线地址
-      description: 读取当前 ADB 清单并核验该手机；已断开且已有硬件身份记录的无线设备优先核验 ADB 中已在线的未登记无线传输（覆盖 IP 变化后已连上的场景），再按最近在线顺序尝试已登记连接地址（对僵死 offline 链路先定向断开再重连，并短时等待握手就绪），若均失败则按 mDNS 匹配同服务名、同硬件序列号前缀或同 IP 的无线广播并在硬件身份核验通过后更新链路地址（不符则立即断开）；USB 设备重新读取连接与授权状态。若订阅先发布更新清单，使用更新清单继续本次刷新；订阅中断、离线、未授权、连接失败或身份不符返回明确错误。已隔离或待清理设备按既有恢复流程重新核验资源。保留名称、标签及分配意图，不配对、不新增链路、不复活旧 AI 任务。
+      description: 读取当前 ADB 清单并核验该手机。离线无线设备优先在限时内核验已经在线的候选；未找到或候选暂不可核验时，按最近在线顺序连接已保存地址，必要时先定向断开僵死传输，再限时确认握手。保存地址不可达时，已核验设备可按 mDNS 匹配并复核硬件后更新地址。原订阅中断、离线、未授权、连接失败或身份不符返回错误。保留分配意图，不配对、不新增链路、不复活旧任务。
       security: [{adminSession: []}]
       parameters:
         - $ref: '#/components/parameters/Origin'

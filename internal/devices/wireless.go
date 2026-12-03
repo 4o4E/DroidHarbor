@@ -108,11 +108,16 @@ func (r *Registry) ConnectWireless(ctx context.Context, actorID string, service 
 	if err := r.checkWirelessService(ctx, service, false); err != nil {
 		return nil, err
 	}
+	return r.connectDiscoveredWireless(ctx, actorID, service.Endpoint)
+}
+
+func (r *Registry) connectDiscoveredWireless(ctx context.Context, actorID, endpoint string) ([]Discovered, error) {
 	operationID, err := r.beginWirelessAction(ctx, actorID, "device.wireless.connect")
 	if err != nil {
 		return nil, err
 	}
-	if _, err := r.client.Connect(ctx, service.Endpoint); err != nil {
+	result, err := r.client.Connect(ctx, endpoint)
+	if err != nil {
 		if errors.Is(err, adb.ErrConnectRejected) {
 			_, _ = r.db.ExecContext(context.WithoutCancel(ctx), `UPDATE operation_records SET status='failed',result_code='DEVICE_DISCONNECTED',finished_at=? WHERE id=?`, time.Now().UTC().UnixMilli(), operationID)
 			return nil, &Error{Code: "DEVICE_DISCONNECTED", Message: "无法连接该无线地址，请检查手机无线调试是否开启且与 ADB Server 同网", Status: 503, Cause: err}
@@ -122,17 +127,20 @@ func (r *Registry) ConnectWireless(ctx context.Context, actorID string, service 
 	if err := r.finishWirelessAction(ctx, operationID); err != nil {
 		return nil, err
 	}
-	if err := r.refreshInventory(ctx); err != nil {
-		// A tracker may publish the connected endpoint while the one-shot read
-		// is in flight. Accept only that newer, authoritative observation.
-		var stateError *Error
-		r.mu.RLock()
-		_, observed := r.discovered[service.Endpoint]
-		current := r.ready && observed && !r.ambiguous[service.Endpoint]
-		r.mu.RUnlock()
-		if !errors.As(err, &stateError) || stateError.Code != "DEVICE_STATE_CHANGED" || !current {
-			return nil, &Error{Code: "WIRELESS_INVENTORY_UNAVAILABLE", Message: "无线连接已确认，但设备清单尚未同步，请读取已发现设备；无需重复连接", Status: 503, Cause: err}
-		}
+	serial, _ := connectedTarget(result)
+	observed, _, err := r.waitForLinkReady(ctx, serial, endpoint, min(r.timeout, 3*time.Second))
+	ready := (observed.State == "device" && observed.TransportID != 0) || observed.State == "unauthorized"
+	if err != nil || !ready {
+		return nil, &Error{Code: "WIRELESS_INVENTORY_UNAVAILABLE", Message: "ADB 已接受连接，但尚未确认设备状态；请读取已发现设备，无需重复连接", Status: 503, Cause: err}
 	}
 	return r.Discover(ctx)
+}
+
+// adb.Client.Connect accepts only these two result formats.
+func connectedTarget(result string) (serial string, reused bool) {
+	const reusedPrefix = "already connected to "
+	if strings.HasPrefix(strings.ToLower(result), reusedPrefix) {
+		return result[len(reusedPrefix):], true
+	}
+	return result[len("connected to "):], false
 }

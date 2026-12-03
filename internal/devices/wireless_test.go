@@ -20,6 +20,10 @@ import (
 )
 
 func wirelessRegistry(t *testing.T, respond func(string) string) *Registry {
+	return wirelessRegistryWithTransport(t, respond, nil)
+}
+
+func wirelessRegistryWithTransport(t *testing.T, respond func(string) string, transport func(string, string, string) string) *Registry {
 	t.Helper()
 	db, err := storage.Open(context.Background(), filepath.Join(t.TempDir(), "wireless.db"))
 	if err != nil {
@@ -73,6 +77,9 @@ func wirelessRegistry(t *testing.T, respond func(string) string) *Registry {
 					output := "hardware-one\nMaker\nPhone\nproduct\n15\n35\n"
 					if command == "exec:dumpsys display" {
 						output = "Logical Displays:\n  Display 0:\n    mBaseDisplayInfo=DisplayInfo{real 1080 x 2400, rotation 0}\n    mOverrideDisplayInfo=null\n"
+					}
+					if transport != nil {
+						output = transport(service, command, output)
 					}
 					if _, err := io.WriteString(conn, "OKAY"+output); err != nil {
 						t.Error(err)

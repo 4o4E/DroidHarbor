@@ -538,3 +538,142 @@ func TestManualRefreshRecoversViaMDNSWhenBothIPAndPortChangedBySerialPrefix(t *t
 		t.Fatalf("recovered endpoint = %q, want %q", endpoint, newEndpoint)
 	}
 }
+
+func TestManualRefreshReconnectsSavedAddressWhenTentativeCandidateHasNoIdentity(t *testing.T) {
+	const saved = "192.0.2.10:5555"
+	const candidate = "192.0.2.11:5555"
+	var connected bool
+	registry := wirelessRegistryWithTransport(t, func(request string) string {
+		switch request {
+		case "host:devices-l":
+			if connected {
+				return saved + " device device:product transport_id:10\n"
+			}
+			return candidate + " device device:product transport_id:11\n"
+		case "host:connect:" + saved:
+			connected = true
+			return "connected to " + saved
+		default:
+			t.Errorf("unexpected ADB request %q", request)
+			return ""
+		}
+	}, func(transport, _ string, output string) string {
+		if transport == "host:transport-id:11" {
+			return ""
+		}
+		return output
+	})
+	ctx := context.Background()
+	entry, err := registry.Register(ctx, "admin", Registration{DisplayName: "saved phone", LinkRequest: LinkRequest{Kind: "wifi", Endpoint: saved}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence, err := json.Marshal(Evidence{Serial: "hardware-one", Manufacturer: "Maker", Model: "Phone", Product: "product"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registry.db.Exec(`UPDATE device_links SET identity_evidence=? WHERE id=?`, string(evidence), entry.LinkID); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.Refresh(ctx, "admin", entry.DeviceID); err != nil {
+		t.Fatalf("tentative candidate stopped recovery of the saved address: %v", err)
+	}
+	link, _, err := registry.registered(ctx, entry.DeviceID, entry.LinkID)
+	if err != nil || link.endpoint != saved || link.serial != saved {
+		t.Fatalf("saved device did not reconnect at %s: link=%+v err=%v", saved, link, err)
+	}
+}
+
+func TestSlowIdentityProbeDoesNotBlockAnotherDeviceChange(t *testing.T) {
+	probing, release := make(chan struct{}), make(chan struct{})
+	registry := wirelessRegistryWithTransport(t, func(request string) string {
+		t.Errorf("unexpected ADB request %q", request)
+		return ""
+	}, func(_, command, output string) string {
+		if command == identityService {
+			close(probing)
+			<-release
+		}
+		return output
+	})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	slow, err := registry.Register(ctx, "admin", Registration{DisplayName: "slow USB", LinkRequest: LinkRequest{Kind: "usb", Endpoint: "slow"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := registry.Register(ctx, "admin", Registration{DisplayName: "other USB", LinkRequest: LinkRequest{Kind: "usb", Endpoint: "other"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry.publish([]adb.Device{{Serial: "slow", State: "device", TransportID: 20}}, context.Background())
+	verified := make(chan error, 1)
+	go func() {
+		_, err := registry.Verify(ctx, "admin", slow.DeviceID, slow.LinkID)
+		verified <- err
+	}()
+	select {
+	case <-probing:
+	case err := <-verified:
+		t.Fatalf("verification returned before the probe: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	added := make(chan error, 1)
+	go func() {
+		_, err := registry.AddLink(ctx, "admin", other.DeviceID, LinkRequest{Kind: "wifi", Endpoint: "192.0.2.12:5555"})
+		added <- err
+	}()
+	select {
+	case err := <-added:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("a slow probe blocked another device's link change")
+	}
+	select {
+	case err := <-verified:
+		t.Fatalf("verification escaped the gated probe: %v", err)
+	default:
+	}
+	close(release)
+	select {
+	case err := <-verified:
+		if err != nil {
+			t.Fatalf("unrelated link change invalidated a still-current transport: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
+func TestRefreshLinkHandshakeDeadlineIsNotADBUnavailable(t *testing.T) {
+	const endpoint = "192.0.2.12:5555"
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	// The ADB socket accepts TCP but never answers the first inventory query.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	client, err := adb.NewClient(listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry := New(ctx, nil, client, slog.New(slog.NewTextHandler(io.Discard, nil)), time.Second)
+	defer registry.Close()
+	registry.publish(nil, ctx)
+	observed, _, err := registry.waitForLinkReady(ctx, endpoint, endpoint, 40*time.Millisecond)
+	if err != nil || observed.State == "device" || ctx.Err() != nil {
+		t.Fatalf("only this link's handshake should time out: observed=%+v err=%v parent=%v", observed, err, ctx.Err())
+	}
+}
