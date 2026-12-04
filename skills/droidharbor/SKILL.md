@@ -19,17 +19,28 @@ In every command below, `<cli>` means that selected absolute binary path, quoted
 ## Prerequisites and secret handling
 
 - Use the released Windows or Linux CLI and the locked native Android Debug Bridge 1.0.41 / platform-tools 37.0.1; `connect` rejects other versions and does not download or upgrade adb. Use the administrator-provided HTTP(S) server address. Never put credentials in URLs or follow a redirect to another server.
-- Store the caller credential JSON (containing `token`) in a private file. Never print it, paste it into a command, put it in an environment variable, or commit it. Linux: protect the file as mode 0600. Windows: use a directory with an ACL granting access only to the task's run account. Keep task state in a separate private directory; Linux directory mode 0700, Windows private ACL, with its parent directory already present. The CLI manages task ADB keys automatically. Even though it supplies task-specific `HOME`, `ANDROID_USER_HOME`, and `ADB_VENDOR_KEYS`, official Windows adb still reads the current Windows profile's default user key and may generate it if missing; those variables do not isolate that profile or guarantee the default key is not read. Do not overwrite/delete existing default keys. Only the registered task key authenticates to the platform gateway.
-- Use one task directory and unique task ID per task. Keep the caller credential outside that task directory where practical. Do not expose task state, task secrets, private keys, or local connection control material in logs or output.
+- Keep task state in a separate private directory; Linux directory mode 0700, Windows private ACL, with its parent directory already present. Use a unique directory and task ID per task. Do not expose task state, task secrets, private keys, or local connection control material in logs or output.
+- The CLI manages task ADB keys automatically. Even though it supplies task-specific `HOME`, `ANDROID_USER_HOME`, and `ADB_VENDOR_KEYS`, official Windows adb still reads the current Windows profile's default user key and may generate it if missing; those variables do not isolate that profile or guarantee the default key is not read. Do not overwrite/delete existing default keys. Only the registered task key authenticates to the platform gateway.
+
+## Configure the caller
+
+Create `~/.config/droidharbor/config` in the OS account's home directory (`%USERPROFILE%` on Windows). This file is separate from the Skill directory and the server's `.env`. Save one `key=value` entry per line:
+
+```dotenv
+server=https://droidharbor.example
+token=<caller-token>
+```
+
+Use the token issued under **Caller Credentials** on that server, not the administrator token. On Linux, protect the file with mode 0600; on Windows, restrict the configuration directory's ACL to the task's run account. The CLI reads the file directly for `capabilities`, `devices`, and `claim`. Do not open it into the conversation or shell output, pass the token as a command argument or environment variable, or include the file in source control or a Skill package. If the CLI reports missing or invalid configuration, ask the account owner to correct the file without sharing the token in chat.
 
 ## Check and claim
 
-Set these values in the harness's live environment/configuration (not as secrets in command arguments): `DROIDHARBOR_SERVER`, `DROIDHARBOR_CREDENTIAL_FILE`, `DROIDHARBOR_TASK_DIR`, and `DROIDHARBOR_TASK_ID`. Substitute their values in command examples below; these names are documentation placeholders, not CLI environment-variable interfaces. Ensure the parent directory of `DROIDHARBOR_TASK_DIR` already exists and is private before claiming.
+Choose a private task directory and a unique task ID for this run. Existing lease and connection commands use their saved task state, not the caller config.
 
 ```text
 <cli> version
-<cli> capabilities --server <server-address> --credential-file <caller-JSON>
-<cli> claim --server <server-address> --credential-file <caller-JSON> --task-dir <private-task-dir> --task-id <task-id> --tag <required-tag> [--tag <another-required-tag>]
+<cli> capabilities
+<cli> claim --task-dir <private-task-dir> --task-id <task-id> --tag <required-tag> [--tag <another-tag>]
 <cli> status --task-dir <private-task-dir>
 ```
 

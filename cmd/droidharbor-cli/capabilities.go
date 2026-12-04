@@ -2,9 +2,7 @@ package main
 
 import (
 	"encoding/json"
-	"flag"
 	"fmt"
-	"io"
 )
 
 type commandFailure struct {
@@ -16,23 +14,19 @@ type commandFailure struct {
 }
 
 func capabilities(args []string) (json.RawMessage, *commandFailure) {
-	flags := flag.NewFlagSet("capabilities", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	server := flags.String("server", "", "平台 HTTP(S) 地址")
-	credential := flags.String("credential-file", "", "含 token 的 JSON 文件")
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || *server == "" || *credential == "" {
-		return nil, &commandFailure{Code: "INVALID_ARGUMENT", Message: "用法：droidharbor-cli capabilities --server <http://host:port> --credential-file <JSON 文件>", exitCode: 2}
+	if len(args) != 0 {
+		return nil, &commandFailure{Code: "INVALID_ARGUMENT", Message: "capabilities 不接受额外参数", exitCode: 2}
 	}
-	token, failure := readCredential(*credential)
+	config, failure := readClientConfig()
 	if failure != nil {
 		return nil, failure
 	}
-	api, failure := newAPI(*server)
+	api, failure := newAPI(config.server)
 	if failure != nil {
 		return nil, failure
 	}
 	defer api.client.CloseIdleConnections()
-	data, status, requestID, err := api.do("GET", "/capabilities", nil, map[string]string{"Authorization": "Bearer " + token})
+	data, status, requestID, err := api.do("GET", "/capabilities", nil, map[string]string{"Authorization": "Bearer " + config.token})
 	if err != nil {
 		return nil, &commandFailure{Code: "CONNECTION_FAILED", Message: err.Error(), exitCode: 4}
 	}

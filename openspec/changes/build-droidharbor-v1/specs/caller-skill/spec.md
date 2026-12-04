@@ -17,6 +17,10 @@
 - **WHEN** 调用方解压并安装发布的 `droidharbor` Skill 目录
 - **THEN** 按该目录选择 `scripts/windows-amd64/droidharbor-cli.exe` 或 `scripts/linux-amd64/droidharbor-cli` 的绝对路径，Linux 首次赋予可执行权限；无需另行下载 CLI 或写入全局 PATH，原生 ADB 仍由调用机提供
 
+#### Scenario: 读取调用方配置
+- **WHEN** 调用方在运行账户的 `~/.config/droidharbor/config` 以 `key=value` 写入 `server` 与 `token`
+- **THEN** `capabilities`、`devices` 和 `claim` 由 CLI 直接读取配置；文件缺失或无效时明确失败，不输出凭证明文。已有租约和连接仍使用各自的任务状态，不读取调用方配置
+
 #### Scenario: 领用保留应用状态的手机
 - **WHEN** 新任务成功认领上一任务释放的手机
 - **THEN** Skill 指导先观察当前画面/设备状态，不假定应用已关闭、页面已复位或账号重新登录

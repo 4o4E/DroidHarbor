@@ -8,8 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
-	"runtime"
 	"time"
 )
 
@@ -90,35 +88,4 @@ func httpFailure(data []byte, status int, requestID string) *commandFailure {
 		f.exitCode = 5
 	}
 	return f
-}
-
-func readCredential(path string) (string, *commandFailure) {
-	file, err := os.Open(path)
-	if err != nil {
-		return "", &commandFailure{Code: "CREDENTIAL_FILE_ERROR", Message: err.Error(), exitCode: 2}
-	}
-	info, err := file.Stat()
-	if err != nil {
-		return "", &commandFailure{Code: "CREDENTIAL_FILE_ERROR", Message: errors.Join(err, file.Close()).Error(), exitCode: 2}
-	}
-	if runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
-		message := "凭证文件不能允许其他用户或用户组读写；请设置为 0600"
-		if closeErr := file.Close(); closeErr != nil {
-			message = errors.Join(errors.New(message), closeErr).Error()
-		}
-		return "", &commandFailure{Code: "CREDENTIAL_FILE_PERMISSIONS", Message: message, exitCode: 2}
-	}
-	data, readErr := io.ReadAll(io.LimitReader(file, 16385))
-	closeErr := file.Close()
-	if readErr != nil || closeErr != nil || len(data) > 16384 {
-		message := errors.Join(readErr, closeErr, errors.New("无法完整读取凭证文件或文件超过 16 KiB")).Error()
-		return "", &commandFailure{Code: "CREDENTIAL_FILE_ERROR", Message: message, exitCode: 2}
-	}
-	var credential struct {
-		Token string `json:"token"`
-	}
-	if json.Unmarshal(data, &credential) != nil || credential.Token == "" {
-		return "", &commandFailure{Code: "INVALID_CREDENTIAL_FILE", Message: "凭证文件必须为包含非空 token 的 JSON 对象", exitCode: 2}
-	}
-	return credential.Token, nil
 }

@@ -6,21 +6,34 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 )
 
-func capabilityTestServer(t *testing.T, handler http.HandlerFunc) []string {
+func clientTestServer(t *testing.T, token string, handler http.HandlerFunc) {
 	t.Helper()
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
-	directory := t.TempDir()
-	credentialFile := filepath.Join(directory, "caller.json")
-	if err := os.WriteFile(credentialFile, []byte(`{"token":"test-private-bearer"}`), 0600); err != nil {
+	writeTestClientConfig(t, "server="+server.URL+"\ntoken="+token+"\n")
+}
+
+func writeTestClientConfig(t *testing.T, contents string) {
+	t.Helper()
+	home := t.TempDir()
+	if runtime.GOOS == "windows" {
+		t.Setenv("USERPROFILE", home)
+	} else {
+		t.Setenv("HOME", home)
+	}
+	directory := filepath.Join(home, ".config", "droidharbor")
+	if err := os.MkdirAll(directory, 0700); err != nil {
 		t.Fatal(err)
 	}
-	return []string{"--server", server.URL, "--credential-file", credentialFile}
+	if err := os.WriteFile(filepath.Join(directory, "config"), []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestCapabilitiesDoesNotForwardCredentialsOnRedirect(t *testing.T) {
@@ -30,14 +43,14 @@ func TestCapabilitiesDoesNotForwardCredentialsOnRedirect(t *testing.T) {
 		fmt.Fprintln(w, `{"apiMajor":1,"features":{"callerCredentials":true}}`)
 	}))
 	defer destination.Close()
-	args := capabilityTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+	clientTestServer(t, "test-private-bearer", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer test-private-bearer" {
 			w.WriteHeader(401)
 			return
 		}
 		http.Redirect(w, r, destination.URL, http.StatusTemporaryRedirect)
 	})
-	_, failure := capabilities(args)
+	_, failure := capabilities(nil)
 	if failure == nil || failure.Code != "HTTP_ERROR" || !strings.Contains(failure.Message, "307") {
 		t.Fatal("redirect was not rejected as an HTTP failure")
 	}
@@ -47,11 +60,11 @@ func TestCapabilitiesDoesNotForwardCredentialsOnRedirect(t *testing.T) {
 }
 
 func TestCapabilitiesRejectsIncompatibleAPIMajor(t *testing.T) {
-	args := capabilityTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+	clientTestServer(t, "test-private-bearer", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintln(w, `{"apiMajor":2,"features":{"callerCredentials":true},"optionalFutureField":true}`)
 	})
-	_, failure := capabilities(args)
+	_, failure := capabilities(nil)
 	if failure == nil || failure.Code != "API_INCOMPATIBLE" || failure.exitCode != 5 {
 		t.Fatal("incompatible API was accepted")
 	}

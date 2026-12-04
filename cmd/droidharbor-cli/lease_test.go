@@ -13,16 +13,17 @@ import (
 	"testing"
 )
 
-func leaseTestInputs(t *testing.T, handler http.HandlerFunc) ([]string, string) {
-	t.Helper()
-	server := httptest.NewServer(handler)
-	t.Cleanup(server.Close)
-	root := t.TempDir()
-	credential := filepath.Join(root, "caller.json")
-	if err := os.WriteFile(credential, []byte(`{"token":"caller-secret-not-to-persist"}`), 0600); err != nil {
-		t.Fatal(err)
+func TestClaimRejectsInvalidConfigBeforeCreatingTask(t *testing.T) {
+	const privateValue = "test-value-must-not-appear-in-errors"
+	writeTestClientConfig(t, "server=http://127.0.0.1:1\ntoken='"+privateValue+"\n")
+	taskDir := filepath.Join(t.TempDir(), "task")
+	_, failure := claim([]string{"--task-dir", taskDir})
+	if failure == nil || failure.Code != "INVALID_CONFIG_FILE" || strings.Contains(failure.Message, privateValue) {
+		t.Fatal("malformed client configuration was not rejected without revealing the secret")
 	}
-	return []string{"--server", server.URL, "--credential-file", credential}, root
+	if _, err := os.Stat(taskDir); !os.IsNotExist(err) {
+		t.Fatalf("invalid client configuration created task state: %v", err)
+	}
 }
 
 func TestClaimPersistsStateBeforeUnknownResponseAndReusesIt(t *testing.T) {
@@ -30,7 +31,7 @@ func TestClaimPersistsStateBeforeUnknownResponseAndReusesIt(t *testing.T) {
 	var posts int
 	var firstKey string
 	var firstBody []byte
-	args, root := leaseTestInputs(t, func(w http.ResponseWriter, r *http.Request) {
+	clientTestServer(t, "caller-secret-not-to-persist", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/capabilities" {
 			fmt.Fprintln(w, `{"apiMajor":1,"features":{"leaseClaim":true}}`)
 			return
@@ -67,8 +68,8 @@ func TestClaimPersistsStateBeforeUnknownResponseAndReusesIt(t *testing.T) {
 		}
 		http.NotFound(w, r)
 	})
-	taskDir := filepath.Join(root, "task")
-	args = append(args, "--task-dir", taskDir, "--tag", " blue ", "--tag", "blue", "--task-id", "task-fixed", "--device-name", "9R")
+	taskDir := filepath.Join(t.TempDir(), "task")
+	args := []string{"--task-dir", taskDir, "--tag", " blue ", "--tag", "blue", "--task-id", "task-fixed", "--device-name", "9R"}
 	_, failure := claim(args)
 	if failure == nil || failure.Code != "RESULT_UNKNOWN" {
 		t.Fatalf("first claim failure=%+v", failure)
@@ -112,19 +113,18 @@ func TestClaimPersistsStateBeforeUnknownResponseAndReusesIt(t *testing.T) {
 }
 
 func TestClaimRejectsConflictingTaskDirectory(t *testing.T) {
-	args, root := leaseTestInputs(t, func(w http.ResponseWriter, r *http.Request) {
+	clientTestServer(t, "caller-secret-not-to-persist", func(w http.ResponseWriter, r *http.Request) {
 		t.Error("conflicting directory must not contact server")
 		http.Error(w, "unexpected request", http.StatusInternalServerError)
 	})
-	taskDir := filepath.Join(root, "existing")
+	taskDir := filepath.Join(t.TempDir(), "existing")
 	if err := os.Mkdir(taskDir, 0700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(taskDir, "unrelated"), []byte("keep"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	args = append(args, "--task-dir", taskDir)
-	_, failure := claim(args)
+	_, failure := claim([]string{"--task-dir", taskDir})
 	if failure == nil || failure.Code != "TASK_DIRECTORY_CONFLICT" {
 		t.Fatalf("expected explicit directory conflict, got %+v", failure)
 	}
@@ -134,7 +134,7 @@ func TestClaimRejectsConflictingTaskDirectory(t *testing.T) {
 }
 
 func TestRenewRejectsUndeclaredSuccessResponseAsUnknown(t *testing.T) {
-	server, root := leaseTestInputs(t, func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/capabilities" {
 			fmt.Fprintln(w, `{"apiMajor":1,"features":{"leaseClaim":true}}`)
 			return
@@ -148,13 +148,14 @@ func TestRenewRejectsUndeclaredSuccessResponseAsUnknown(t *testing.T) {
 			return
 		}
 		http.NotFound(w, r)
-	})
-	taskDir := filepath.Join(root, "task")
+	}))
+	t.Cleanup(server.Close)
+	taskDir := filepath.Join(t.TempDir(), "task")
 	if err := os.Mkdir(taskDir, 0700); err != nil {
 		t.Fatal(err)
 	}
 	state := &taskState{
-		Server:         server[1],
+		Server:         server.URL,
 		TaskID:         "task-fixed",
 		TaskSecret:     strings.Repeat("a", 64),
 		IdempotencyKey: strings.Repeat("b", 64),

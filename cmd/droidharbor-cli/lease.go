@@ -46,13 +46,11 @@ type leaseResponse struct {
 }
 
 type leaseCommandOptions struct {
-	taskDir        string
-	server         string
-	credentialFile string
-	taskID         string
-	tags           []string
-	deviceID       string
-	deviceName     string
+	taskDir    string
+	taskID     string
+	tags       []string
+	deviceID   string
+	deviceName string
 }
 
 type stringSliceFlag []string
@@ -97,17 +95,15 @@ func parseLeaseFlags(command string, args []string, claim bool) (leaseCommandOpt
 	flags.StringVar(&options.taskDir, "task-dir", "", "受保护的任务目录")
 	var tags stringSliceFlag
 	if claim {
-		flags.StringVar(&options.server, "server", "", "平台 HTTP(S) 地址")
-		flags.StringVar(&options.credentialFile, "credential-file", "", "含 token 的 JSON 文件")
 		flags.StringVar(&options.taskID, "task-id", "", "可选的外部任务 ID")
 		flags.Var(&tags, "tag", "所需标签（可重复）")
 		flags.StringVar(&options.deviceID, "device-id", "", "完整设备 ID，与 device-name 二选一")
 		flags.StringVar(&options.deviceName, "device-name", "", "精确设备名称，与 device-id 二选一")
 	}
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || options.taskDir == "" || (claim && (options.server == "" || options.credentialFile == "")) {
+	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || options.taskDir == "" {
 		usage := "用法：droidharbor-cli " + command + " --task-dir <目录>"
 		if claim {
-			usage = "用法：droidharbor-cli claim --task-dir <目录> --server <http://host:port> --credential-file <JSON 文件> [--tag <标签>]... [--task-id <ID>] [--device-name <精确名称> | --device-id <完整 ID>]"
+			usage = "用法：droidharbor-cli claim --task-dir <目录> [--tag <标签>]... [--task-id <ID>] [--device-name <精确名称> | --device-id <完整 ID>]"
 		}
 		return leaseCommandOptions{}, &commandFailure{Code: "INVALID_ARGUMENT", Message: usage, exitCode: 2}
 	}
@@ -271,6 +267,18 @@ func runLeaseCommand(command string, args []string) (result json.RawMessage, fai
 	if failure != nil {
 		return nil, failure
 	}
+	var server, callerToken string
+	if isClaim {
+		config, failure := readClientConfig()
+		if failure != nil {
+			return nil, failure
+		}
+		base, failure := parseServerURL(config.server)
+		if failure != nil {
+			return nil, failure
+		}
+		server, callerToken = base.String(), config.token
+	}
 	directory, unlock, failure := lockedTaskDir(options.taskDir, isClaim)
 	if failure != nil {
 		return nil, failure
@@ -286,7 +294,7 @@ func runLeaseCommand(command string, args []string) (result json.RawMessage, fai
 		}
 	}()
 
-	state, callerToken, failure := prepareTaskState(directory, options, isClaim)
+	state, failure := prepareTaskState(directory, options, isClaim, server)
 	if failure != nil {
 		return nil, failure
 	}
@@ -357,81 +365,74 @@ func runLeaseCommand(command string, args []string) (result json.RawMessage, fai
 	return encoded, nil
 }
 
-func prepareTaskState(directory string, options leaseCommandOptions, claim bool) (*taskState, string, *commandFailure) {
+func prepareTaskState(directory string, options leaseCommandOptions, claim bool, server string) (*taskState, *commandFailure) {
 	if !claim {
 		state, failure := loadTaskState(directory)
 		if failure != nil {
-			return nil, "", failure
+			return nil, failure
 		}
 		if state.LeaseID == "" {
-			return nil, "", &commandFailure{Code: "RESULT_UNKNOWN", Message: "尚未收到 leaseId，首次认领结果未知；使用相同凭证显式运行 claim 恢复原请求，不能新建任务", exitCode: 6}
+			return nil, &commandFailure{Code: "RESULT_UNKNOWN", Message: "尚未收到 leaseId，首次认领结果未知；使用相同凭证显式运行 claim 恢复原请求，不能新建任务", exitCode: 6}
 		}
-		return state, "", nil
+		return state, nil
 	}
 
-	base, failure := parseServerURL(options.server)
-	if failure != nil {
-		return nil, "", failure
-	}
-	server := strings.TrimRight(base.String(), "/")
 	statePath := filepath.Join(directory, taskStateName)
 	_, err := os.Stat(statePath)
 	if err == nil {
 		state, stateFailure := loadTaskState(directory)
 		if stateFailure != nil {
-			return nil, "", stateFailure
+			return nil, stateFailure
 		}
 		if state.Server != server || (options.taskID != "" && state.TaskID != options.taskID) {
-			return nil, "", &commandFailure{Code: "TASK_DIRECTORY_CONFLICT", Message: "任务目录已绑定其他平台或 taskId", exitCode: 2}
+			return nil, &commandFailure{Code: "TASK_DIRECTORY_CONFLICT", Message: "任务目录已绑定其他平台或 taskId", exitCode: 2}
 		}
 		tags, tagErr := canonicalRequiredTags(options.tags)
 		if tagErr != nil {
-			return nil, "", &commandFailure{Code: "INVALID_ARGUMENT", Message: tagErr.Error(), exitCode: 2}
+			return nil, &commandFailure{Code: "INVALID_ARGUMENT", Message: tagErr.Error(), exitCode: 2}
 		}
 		if !sameStrings(state.RequiredTags, tags) || state.DeviceID != options.deviceID || state.DeviceName != options.deviceName {
-			return nil, "", &commandFailure{Code: "TASK_DIRECTORY_CONFLICT", Message: "已保存的认领请求参数不匹配；禁止更改任务秘密或幂等键", exitCode: 2}
+			return nil, &commandFailure{Code: "TASK_DIRECTORY_CONFLICT", Message: "已保存的认领请求参数不匹配；禁止更改任务秘密或幂等键", exitCode: 2}
 		}
-		token, tokenFailure := readCredential(options.credentialFile)
-		return state, token, tokenFailure
+		return state, nil
 	}
 	if !os.IsNotExist(err) {
-		return nil, "", &commandFailure{Code: "TASK_STATE_ERROR", Message: err.Error(), exitCode: 2}
+		return nil, &commandFailure{Code: "TASK_STATE_ERROR", Message: err.Error(), exitCode: 2}
 	}
 	entries, err := os.ReadDir(directory)
 	if err != nil {
-		return nil, "", &commandFailure{Code: "TASK_STATE_ERROR", Message: err.Error(), exitCode: 2}
+		return nil, &commandFailure{Code: "TASK_STATE_ERROR", Message: err.Error(), exitCode: 2}
 	}
 	if len(entries) > 1 || (len(entries) == 1 && entries[0].Name() != ".task.lock") {
-		return nil, "", &commandFailure{Code: "TASK_DIRECTORY_CONFLICT", Message: "任务目录非空且没有有效任务状态", exitCode: 2}
+		return nil, &commandFailure{Code: "TASK_DIRECTORY_CONFLICT", Message: "任务目录非空且没有有效任务状态", exitCode: 2}
 	}
 
 	taskID := options.taskID
 	if taskID == "" {
 		taskID, err = randomHex(16)
 		if err != nil {
-			return nil, "", &commandFailure{Code: "RANDOM_FAILED", Message: "无法生成任务 ID", exitCode: 2}
+			return nil, &commandFailure{Code: "RANDOM_FAILED", Message: "无法生成任务 ID", exitCode: 2}
 		}
 	} else if strings.TrimSpace(taskID) == "" || !utf8.ValidString(taskID) {
-		return nil, "", &commandFailure{Code: "INVALID_ARGUMENT", Message: "taskId 不能为空且必须为有效 UTF-8", exitCode: 2}
+		return nil, &commandFailure{Code: "INVALID_ARGUMENT", Message: "taskId 不能为空且必须为有效 UTF-8", exitCode: 2}
 	}
 	secret, err := randomHex(32)
 	if err != nil {
-		return nil, "", &commandFailure{Code: "RANDOM_FAILED", Message: "无法生成任务秘密", exitCode: 2}
+		return nil, &commandFailure{Code: "RANDOM_FAILED", Message: "无法生成任务秘密", exitCode: 2}
 	}
 	idempotencyKey, err := randomHex(32)
 	if err != nil {
-		return nil, "", &commandFailure{Code: "RANDOM_FAILED", Message: "无法生成幂等键", exitCode: 2}
+		return nil, &commandFailure{Code: "RANDOM_FAILED", Message: "无法生成幂等键", exitCode: 2}
 	}
 	tags, err := canonicalRequiredTags(options.tags)
 	if err != nil {
-		return nil, "", &commandFailure{Code: "INVALID_ARGUMENT", Message: err.Error(), exitCode: 2}
+		return nil, &commandFailure{Code: "INVALID_ARGUMENT", Message: err.Error(), exitCode: 2}
 	}
 	state := &taskState{Server: server, TaskID: taskID, TaskSecret: secret, IdempotencyKey: idempotencyKey, RequiredTags: tags, DeviceID: options.deviceID, DeviceName: options.deviceName}
 	if failure := saveTaskState(directory, state); failure != nil {
-		return nil, "", failure
+		return nil, failure
 	}
-	token, failure := readCredential(options.credentialFile)
-	return state, token, failure
+	return state, nil
 }
 
 func leaseRequest(command string, state *taskState) (string, string, io.Reader) {
