@@ -109,7 +109,7 @@ func (s *session) onPeerReady() {
 	}
 	s.mu.Unlock()
 	if requested {
-		go s.resetDeviceVideo()
+		go s.requestVideoReset()
 	}
 }
 
@@ -322,7 +322,9 @@ func (s *session) handleControl(data []byte) {
 		s.reply(envelope.Sequence, envelope.CaptureEpoch, "request-frame", "waiting-key-frame", nil, nil)
 		return
 	}
-	if !s.frameReady(envelope.CaptureEpoch) {
+	// Safety input release must not be blocked by frame confirmation so held
+	// touches/keys cannot get stuck during recovery or focus loss.
+	if envelope.Type != "release" && !s.frameReady(envelope.CaptureEpoch) {
 		s.reply(envelope.Sequence, envelope.CaptureEpoch, "result", "failed", problem(409, "FRAME_NOT_READY", "必须先确认当前画面关键帧"), nil)
 		return
 	}
@@ -417,17 +419,21 @@ func (s *session) offerFrame(frame *videoFrame) error {
 	if s.ctx.Err() != nil {
 		return nil
 	}
-	if frame.size > maxFrameQueueBytes {
-		s.logBackpressureLocked(frame, "frame_too_large")
+	frameLimit := frameQueueLimit(frame.targetFPS)
+	if cap(s.frames) > 0 && frameLimit > cap(s.frames) {
+		frameLimit = cap(s.frames)
+	}
+	if frame.size > maxSingleFrameBytes {
+		s.logBackpressureLocked(frame, "frame_too_large", frameLimit)
 		return problem(503, "SLOW_VIEWER", "单帧视频超过观看队列字节上限")
 	}
 	if !s.peerReadyClosed && frame.key {
 		s.discardQueuedFramesLocked()
 		s.awaitingKey = true
 	}
-	if len(s.frames) == cap(s.frames) || s.queuedFrameBytes+frame.size > maxFrameQueueBytes {
+	if len(s.frames) >= frameLimit || s.queuedFrameBytes+frame.size > maxFrameQueueBytes {
 		if s.peerReadyClosed {
-			s.recoverBackpressureLocked(frame)
+			s.recoverBackpressureLocked(frame, frameLimit)
 		} else {
 			s.discardQueuedFramesLocked()
 			s.awaitingKey = true
@@ -461,6 +467,20 @@ func (s *session) invalidateFrame() {
 	s.mu.Unlock()
 }
 
+// Same-dimension encoder restarts (e.g. RESET_VIDEO) keep the current capture
+// epoch and active input readiness while aligning video playback to the fresh IDR.
+func (s *session) onSameEpochEncoderReset() {
+	s.mu.Lock()
+	s.awaitingKey = true
+	if !s.ready || s.suspended {
+		s.ready, s.readyEpoch, s.boundaryTimestamp = false, 0, 0
+		s.frameTimestampCount, s.frameTimestampNext = 0, 0
+		s.keyNoticeSent = false
+	}
+	s.discardQueuedFramesLocked()
+	s.mu.Unlock()
+}
+
 func (s *session) requestKeyFrame() {
 	s.mu.Lock()
 	if s.ctx.Err() == nil {
@@ -472,25 +492,23 @@ func (s *session) requestKeyFrame() {
 		}
 		s.waitingSince = time.Now()
 		s.discardQueuedFramesLocked()
-		s.ready, s.readyEpoch, s.boundaryTimestamp = false, 0, 0
 		s.awaitingKey = true
-		s.frameTimestampCount, s.frameTimestampNext = 0, 0
-		s.keyNoticeSent = false
+		if !s.ready || s.suspended {
+			s.ready, s.readyEpoch, s.boundaryTimestamp = false, 0, 0
+			s.frameTimestampCount, s.frameTimestampNext = 0, 0
+			s.keyNoticeSent = false
+		}
 		s.mu.Unlock()
-		go s.resetDeviceVideo()
+		go s.requestVideoReset()
 		return
 	}
 	s.mu.Unlock()
 }
 
-// resetDeviceVideo forces the scrcpy encoder to emit a fresh key frame. The
+// sendResetVideo forces the scrcpy encoder to emit a fresh key frame. The
 // server's default I-frame interval is ten seconds, longer than the viewer
 // key-frame timeout. Request one when no fresh, complete startup GOP exists.
-func (s *session) resetDeviceVideo() {
-	h := s.hub
-	h.mu.Lock()
-	source := h.source
-	h.mu.Unlock()
+func (s *session) sendResetVideo(source *capture.Stream) {
 	if source == nil || s.ctx.Err() != nil {
 		return
 	}
@@ -499,7 +517,9 @@ func (s *session) resetDeviceVideo() {
 	// RESET_VIDEO restarts capture for all viewers; it is not a device write,
 	// so read-only viewers must be able to request a fresh key frame too.
 	if err := source.Send(ctx, scrcpy.ControlMessage{Type: scrcpy.ControlResetVideo}, func() error { return s.check(ctx, false) }); err != nil && s.ctx.Err() == nil {
-		s.manager.deps.Logger.Warn("media_keyframe_request_failed", "sessionId", s.id, "deviceId", h.deviceID, "cause", diagnostics.Cause(err))
+		if s.manager != nil && s.manager.deps.Logger != nil {
+			s.manager.deps.Logger.Warn("media_keyframe_request_failed", "sessionId", s.id, "deviceId", s.hub.deviceID, "cause", diagnostics.Cause(err))
+		}
 	}
 }
 
@@ -523,15 +543,19 @@ func (s *session) markFrameSent(frame *videoFrame, generation uint64) (bool, boo
 		return false, false
 	}
 	notify := false
-	if frame.key && !s.keyNoticeSent {
+	if frame.key {
 		s.waitingSince = time.Time{}
-		s.frameTimestampCount, s.frameTimestampNext = 0, 0
 		if !s.backpressureSince.IsZero() {
-			s.manager.deps.Logger.Info("media_viewer_backpressure_recovered", "sessionId", s.id, "deviceId", h.deviceID, "recoveryMs", time.Since(s.backpressureSince).Milliseconds())
+			if s.manager != nil && s.manager.deps.Logger != nil {
+				s.manager.deps.Logger.Info("media_viewer_backpressure_recovered", "sessionId", s.id, "deviceId", h.deviceID, "recoveryMs", time.Since(s.backpressureSince).Milliseconds())
+			}
 			s.backpressureSince = time.Time{}
 		}
-		s.keyNoticeSent = true
-		notify = true
+		if !s.keyNoticeSent {
+			s.frameTimestampCount, s.frameTimestampNext = 0, 0
+			s.keyNoticeSent = true
+			notify = true
+		}
 	}
 	if s.frameTimestampCount == 0 && !frame.key {
 		return false, false
@@ -720,6 +744,9 @@ func (s *session) applyControl(ctx context.Context, envelope controlEnvelope) er
 	case "release":
 		if err := decodeControlPayload(envelope.Payload, &struct{}{}); err != nil {
 			return problem(422, "INVALID_INPUT", "输入释放参数无效")
+		}
+		if err := s.check(ctx, true); err != nil {
+			return err
 		}
 		return s.withInput(ctx, envelope.CaptureEpoch, func(source *capture.Stream, width, height uint16) error {
 			return s.hub.inputs.release(ctx, s.id, width, height, captureSender(source), func() error { return s.check(ctx, true) })

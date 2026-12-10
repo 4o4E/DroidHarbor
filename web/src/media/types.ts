@@ -24,7 +24,7 @@ export type MediaSession = {
   videoRef: RefObject<HTMLVideoElement | null>
   audioStream: MediaStream | null
   command(type: string, payload?: Record<string, unknown>): Promise<ControlReply>
-  release(): void
+  release(): Promise<ControlReply | null>
   suspend(): Promise<void>
   close(): Promise<void>
 }

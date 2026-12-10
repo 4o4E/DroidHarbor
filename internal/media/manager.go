@@ -351,6 +351,8 @@ func (s *session) finish(reason error) {
 func (h *hub) captureStopped(stopErr, inputErr error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.clearVideoResetTimerLocked()
+	h.lastVideoResetAt = time.Time{}
 	if stopErr != nil {
 		h.cleanupPending = true
 		h.status, h.errorCode, h.effective = "failed", errorCode(stopErr), nil

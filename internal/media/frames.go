@@ -104,6 +104,8 @@ func (h *hub) restart(ctx context.Context, authorize func() error) error {
 		return problem(503, "CAPTURE_FAILED", "已有采集失败，未自动替换采集")
 	}
 	h.status, h.effective, h.waitingSession = "reconfiguring", nil, true
+	h.clearVideoResetTimerLocked()
+	h.lastVideoResetAt = time.Time{}
 	if old != nil {
 		h.source = nil
 		h.cleanupSource = old
@@ -177,6 +179,8 @@ func (h *hub) failSource(source *capture.Stream, err error) {
 		return
 	}
 	h.status, h.errorCode, h.effective = "failed", errorCode(err), nil
+	h.clearVideoResetTimerLocked()
+	h.lastVideoResetAt = time.Time{}
 	members := make([]*session, 0, len(h.members))
 	for _, s := range h.members {
 		members = append(members, s)
@@ -245,14 +249,30 @@ func (h *hub) beginEpoch(source *capture.Stream, packet scrcpy.Packet) error {
 		h.mu.Unlock()
 		return nil
 	}
+	width, height := uint16(packet.Width), uint16(packet.Height)
+	// Same-dimension encoder resets (such as RESET_VIDEO) only refresh codec
+	// config and PTS continuity; they keep the capture epoch and active inputs.
+	if !h.waitingSession && h.epoch > 0 && h.width == width && h.height == height {
+		h.config, h.ptsSet = nil, false
+		h.lastKeyFrameAt = time.Time{}
+		epoch := h.epoch
+		for _, s := range h.members {
+			s.onSameEpochEncoderReset()
+		}
+		h.mu.Unlock()
+		if h.manager != nil && h.manager.deps.Logger != nil {
+			h.manager.deps.Logger.Info("media_video_encoder_reset", "deviceId", h.deviceID, "captureEpoch", epoch, "width", width, "height", height)
+		}
+		return nil
+	}
 	h.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), controlTimeout)
 	defer cancel()
-	if err := h.inputs.releaseAll(ctx, uint16(packet.Width), uint16(packet.Height), source.Send, func() error { return ctx.Err() }); err != nil {
+	if err := h.inputs.releaseAll(ctx, width, height, source.Send, func() error { return ctx.Err() }); err != nil {
 		return err
 	}
 	h.mu.Lock()
-	h.width, h.height = uint16(packet.Width), uint16(packet.Height)
+	h.width, h.height = width, height
 	h.epoch++
 	epoch := h.epoch
 	h.config, h.effective, h.ptsSet, h.waitingSession = nil, nil, false, false
@@ -365,7 +385,7 @@ func (h *hub) publishFrame(source *capture.Stream, packet scrcpy.Packet) error {
 		}
 		h.statisticsAt, h.statisticsFrames, h.statisticsBytes = now, 0, 0
 	}
-	frame := &videoFrame{packets: packets, size: size, source: source, epoch: h.epoch, width: h.width, height: h.height, timestamp: timestamp, key: packet.KeyFrame, observedAt: now}
+	frame := &videoFrame{packets: packets, size: size, source: source, epoch: h.epoch, width: h.width, height: h.height, timestamp: timestamp, targetFPS: h.requested.MaxFPS, key: packet.KeyFrame, observedAt: now}
 	for _, s := range h.members {
 		if err := s.offerFrame(frame); err != nil {
 			s.beginEnd(err)

@@ -140,7 +140,8 @@ export function VideoSurface({ session, mode, rotation = 0, mirrored = false, pa
     if (sessionIdentityRef.current.sessionId !== identity.sessionId || sessionIdentityRef.current.epoch !== identity.epoch) return
     void session.command(type, payload).then(reply => {
       if (!mountedRef.current || sessionIdentityRef.current.sessionId !== identity.sessionId || sessionIdentityRef.current.epoch !== identity.epoch) return
-      if (!['succeeded', 'dispatched', 'waiting-key-frame', 'received', 'acknowledged'].includes(reply.status)) setControlError(describeReply(reply))
+      if (['succeeded', 'dispatched', 'waiting-key-frame', 'received', 'acknowledged'].includes(reply.status)) setControlError('')
+      else setControlError(describeReply(reply))
     }).catch(cause => {
       if (mountedRef.current && sessionIdentityRef.current.sessionId === identity.sessionId && sessionIdentityRef.current.epoch === identity.epoch) {
         setControlError(cause instanceof Error ? cause.message : '设备控制失败')
@@ -175,6 +176,7 @@ export function VideoSurface({ session, mode, rotation = 0, mirrored = false, pa
   }, [mirrored, quarterTurn, session.height, session.width])
 
   const releaseLocalInputs = useCallback(() => {
+    const identity = sessionIdentityRef.current
     pointersRef.current.clear()
     mouseButtonsRef.current.clear()
     keysRef.current.clear()
@@ -184,7 +186,16 @@ export function VideoSurface({ session, mode, rotation = 0, mirrored = false, pa
       window.cancelAnimationFrame(moveFrameRef.current)
       moveFrameRef.current = null
     }
-    session.release()
+    void session.release().then(reply => {
+      if (!reply || !mountedRef.current || sessionIdentityRef.current.sessionId !== identity.sessionId || sessionIdentityRef.current.epoch !== identity.epoch) return
+      // Epoch transitions and suspension already released inputs on the server.
+      if (reply.status === 'dispatched' || reply.status === 'succeeded' || reply.code === 'STALE_CAPTURE_EPOCH' || reply.code === 'SESSION_SUSPENDED') return
+      setControlError(describeReply(reply))
+    }).catch(cause => {
+      if (mountedRef.current && sessionIdentityRef.current.sessionId === identity.sessionId && sessionIdentityRef.current.epoch === identity.epoch) {
+        setControlError(cause instanceof Error ? cause.message : '释放设备输入失败')
+      }
+    })
   }, [session.release])
   useLayoutEffect(() => {
     releaseInputsRef.current = releaseLocalInputs
@@ -209,6 +220,7 @@ export function VideoSurface({ session, mode, rotation = 0, mirrored = false, pa
   const wasControlRef = useRef(canControl)
   useEffect(() => {
     if (wasControlRef.current && !canControl) releaseLocalInputs()
+    else if (!wasControlRef.current && canControl) setControlError('')
     wasControlRef.current = canControl
   }, [canControl, releaseLocalInputs])
 

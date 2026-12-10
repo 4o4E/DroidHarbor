@@ -56,6 +56,8 @@ func (h *hub) startSource(ctx context.Context, authorize func() error) error {
 		if startErr == nil {
 			h.mu.Lock()
 			h.source, h.captureRevision, h.waitingSession = source, deviceRevision, true
+			h.clearVideoResetTimerLocked()
+			h.lastVideoResetAt = time.Time{}
 			if h.packetizer == nil {
 				h.packetizer = rtp.NewPacketizer(1200, 102, 0, &codecs.H264Payloader{}, rtp.NewRandomSequencer(), 90000)
 				h.lastTimestamp = rand.Uint32()

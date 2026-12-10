@@ -713,6 +713,7 @@ export function useMediaSession(deviceId: string, mode: SessionMode, enabled: bo
             if (runtimeRef.current !== runtime || !runtime.active || !runtime.foreground || !runtime.present || runtime.sessionId !== sessionId || runtime.epoch !== epoch || runtime.boundary !== boundary) return
             if (reply.status !== 'succeeded') throw new Error(reply.message || '服务端拒绝当前视频帧确认')
             runtime.acknowledgedBoundary = boundaryKey
+            if (runtime.recoveryAttempt === 0) setSessionError('')
             setReady(true)
             if (runtime.recoveryAttempt > 0 && !runtime.recoveryLogged) {
               runtime.recoveryLogged = true
@@ -747,16 +748,21 @@ export function useMediaSession(deviceId: string, mode: SessionMode, enabled: bo
 
   const sameScope = stateScope.current.deviceId === deviceId && stateScope.current.mode === mode
   const runtimeForRender = sameScope && enabled ? currentRuntime : null
-  const release = useCallback(() => {
+  const release = useCallback((): Promise<ControlReply | null> => {
     const runtime = runtimeForRender
-    if (mode !== 'control' || !ready || !runtime?.foreground || !runtime.present || runtimeRef.current !== runtime) return
-    void command('release', {}).then(reply => {
-      if (runtimeRef.current !== runtime || !runtime.active) return
-      if (reply.status !== 'dispatched' && reply.status !== 'succeeded') setSessionError(reply.message || '释放设备输入失败')
-    }).catch(cause => {
-      if (runtimeRef.current === runtime && runtime.active) setSessionError(errorMessage(cause))
-    })
-  }, [command, mode, ready, runtimeForRender])
+    if (
+      mode !== 'control' ||
+      !runtime?.active ||
+      !runtime.foreground ||
+      !runtime.present ||
+      runtime.epoch <= 0 ||
+      runtime.channel?.readyState !== 'open' ||
+      runtimeRef.current !== runtime
+    ) {
+      return Promise.resolve(null)
+    }
+    return command('release', {})
+  }, [command, mode, runtimeForRender])
 
   const reportedStatus = enabled && foreground && ((status === 'failed' && recoveryAllowed) || (status === 'connecting' && recoveryAttempts.current > 0)) ? 'recovering' : status
   const close = useCallback(() => currentRuntime?.close('closed') ?? Promise.resolve(), [currentRuntime])

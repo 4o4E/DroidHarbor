@@ -76,8 +76,8 @@
 - 正常切换后，每个已访问设备独立保留完整视频链十五秒，包括 WebRTC、媒体轨道、video 节点及解码器；切到第三台不会淘汰前两台。期限内回切直接显示原视频并取消该设备倒计时，下次离开重新计满十五秒。切走立即释放输入并取消旧操作作用域，回切核验权限并确认当前实际帧后开放控制。全部保留窗口计入既有 64 个媒体会话容量，期间继续编码和传输；不预热未访问手机。超时只回收对应窗口；普通关闭、退出、过期、断连、失败或停服务回收，不修改 AI 租约。
 - 当前工作台及独立小窗遇到瞬时视频故障按 1/2/4/8/15 秒自动恢复，稳定十秒重置；离线等待重新核验在线，切走或关闭取消。健康后台流仍独立保留十五秒，失败后台项不主动重建。保持原模式、画质和 AI 租约，实际新帧确认前禁用输入，旧操作不重放。
 - 同设备回收进行中等待实际结果；登录失效、协议/编码不兼容及回收未确认停止恢复并统一通知，不绕过隔离。`media_recovery_attempt`、`media_recovery_session_prepared` 与同 sessionId 的 `media_frame_presented` 区分尝试、准备和真正出画面。
-- 观看队列仍限制八帧/4 MiB，瞬时满时丢弃整段旧视频并在原连接等待新关键帧，不降画质；重复关键帧请求合并。首次积压后五秒内未能完整发送恢复关键帧，或单帧超过字节上限，才以 `SLOW_VIEWER` 结束。必要 RESET_VIDEO 会更新同设备共享采集的画面代次，不等于关闭其他窗口连接。
-- `media_viewer_backpressure` 记录 reason、queuedFrames/queuedBytes、frameBytes/framePackets、lastFrameSendMs/inFlightFrameMs；`media_viewer_backpressure_recovered` 表示完整关键帧恢复发送，真正呈现仍看 `media_frame_presented`。仅凭 SLOW_VIEWER 不判断手机或网络故障。
+- 观看队列按当前采集目标帧率有界至约 300 ms（12–36 帧，30/60/90/120 fps 分别对应 12/18/27/36 帧）及 8 MiB，单帧硬上限 4 MiB；瞬时满或丢包时丢弃整段旧视频并在原连接等待新关键帧，不降画质，同设备 `RESET_VIDEO` 合并并带 1.5 秒冷却防抖。首次积压后五秒内未能完整发送恢复关键帧，或单帧超过字节上限，才以 `SLOW_VIEWER` 结束。同尺寸的 `RESET_VIDEO` 编码器重置与同代次丢包/积压自愈保持当前画面代次与已就绪前台会话的输入许可，不强行松开操作或关闭其他窗口连接；画面尺寸变化、采集重建及未就绪/回切会话仍须确认新帧。安全释放输入（`release`）不受关键帧确认门禁拦截。
+- `media_viewer_backpressure` 记录 reason、queuedFrames/frameLimit、queuedBytes/byteLimit、frameBytes/framePackets、lastFrameSendMs/inFlightFrameMs；`media_viewer_backpressure_recovered` 表示完整关键帧恢复发送，真正呈现仍看 `media_frame_presented`。仅凭 SLOW_VIEWER 不判断手机或网络故障。
 - 设备预览因浏览器切页或关闭而取消时记录 `preview_request_canceled`/499，不误报截图失败，也不取消其他查看者共享的采集；实际设备采集失败和超时继续明确记录。
 - “手机横竖屏切换”是物理旋转请求，能否生效由应用及系统策略决定，不代表向右旋转九十度；方向未变通过全局通知提示。“网页左转”和“网页右转”分别旋转网页画面九十度，只读也能使用，不改变手机方向。日志 `scrcpy_device_rotation_requested` 仅表示设备收到请求，不是实际方向确认。
 - 同版本采集程序在手机端校验后缓存，运行使用独立路径并定向清理；版本缓存不是活跃采集进程。日志 `capture_artifact_uploaded/reused` 区分准备与复用，保留/恢复/开始回收/完成回收各有事件，缓存异常保留阶段与退出码。

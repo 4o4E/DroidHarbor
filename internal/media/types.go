@@ -19,13 +19,17 @@ import (
 
 const (
 	maxSessions           = 64
-	maxQueuedFrames       = 8
-	maxFrameQueueBytes    = 4 << 20
+	minQueuedFrames       = 12
+	maxQueuedFrames       = 36
+	targetQueueWindow     = 300 * time.Millisecond
+	maxSingleFrameBytes   = 4 << 20
+	maxFrameQueueBytes    = 8 << 20
 	maxControlQueueBytes  = 2 << 20
 	controlTimeout        = 5 * time.Second
 	negotiationTimeout    = 20 * time.Second
 	peerConnectionTimeout = 30 * time.Second
 	keyFrameTimeout       = 5 * time.Second
+	videoResetCooldown    = 1500 * time.Millisecond
 	cleanupTimeout        = 10 * time.Second
 	clipboardTimeout      = 10 * time.Second
 	maxScreenshotBytes    = 32 << 20
@@ -196,6 +200,7 @@ type videoFrame struct {
 	epoch         uint64
 	width, height uint16
 	timestamp     uint32
+	targetFPS     int
 	key           bool
 	observedAt    time.Time
 }
@@ -237,6 +242,12 @@ type hub struct {
 	ptsSet                            bool
 	lastFrameAt                       time.Time
 	lastKeyFrameAt                    time.Time
+	lastVideoResetAt                  time.Time
+	videoResetPending                 bool
+	videoResetTimer                   *time.Timer
+	videoResetSource                  *capture.Stream
+	resetCooldownOverride             time.Duration
+	resetVideoSender                  func(*session, *capture.Stream)
 	statisticsAt                      time.Time
 	statisticsFrames, statisticsBytes int64
 	waitingSession                    bool

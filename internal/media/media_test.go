@@ -241,8 +241,8 @@ func TestFrameRecoveryWaitsForKeyframeAndRejectsOldGeneration(t *testing.T) {
 	}
 
 	initialKey := &videoFrame{source: source, epoch: 1, key: true, timestamp: 100}
-	sent, _ := s.markFrameSent(initialKey, s.frameGeneration)
-	if !sent || !s.acknowledgeFrame(1, initialKey.timestamp) || !s.frameReady(1) {
+	sent, notice := s.markFrameSent(initialKey, s.frameGeneration)
+	if !sent || !notice || !s.acknowledgeFrame(1, initialKey.timestamp) || !s.frameReady(1) {
 		t.Fatal("initial sent keyframe did not establish frame readiness")
 	}
 
@@ -255,8 +255,8 @@ func TestFrameRecoveryWaitsForKeyframeAndRejectsOldGeneration(t *testing.T) {
 	s.mu.Unlock()
 
 	s.requestKeyFrame()
-	if s.frameReady(1) || s.acknowledgeFrame(1, initialKey.timestamp) {
-		t.Fatal("recovery retained frame readiness or accepted its pre-recovery boundary")
+	if !s.frameReady(1) {
+		t.Fatal("same-epoch keyframe recovery unexpectedly revoked established frame readiness")
 	}
 	if s.frameCurrent(oldFrame, oldGeneration) {
 		t.Fatal("pre-recovery frame remained current after keyframe recovery")
@@ -285,11 +285,25 @@ func TestFrameRecoveryWaitsForKeyframeAndRejectsOldGeneration(t *testing.T) {
 	if newGeneration == oldGeneration || !s.frameCurrent(newKey, newGeneration) {
 		t.Fatal("new keyframe did not belong to a current recovery generation")
 	}
-	if s.frameReady(1) {
-		t.Fatal("queued keyframe became ready before it was marked sent and acknowledged")
+	sent, notice = s.markFrameSent(newKey, newGeneration)
+	if !sent || notice || !s.frameReady(1) {
+		t.Fatalf("same-epoch recovery keyframe = (%v, %v, ready=%v), want (true, false, true)", sent, notice, s.frameReady(1))
 	}
-	sent, _ = s.markFrameSent(newKey, newGeneration)
-	if !sent || !s.acknowledgeFrame(1, newKey.timestamp) || !s.frameReady(1) {
-		t.Fatal("new sent keyframe boundary did not restore frame readiness")
+
+	// Genuine epoch invalidation still requires a fresh boundary and acknowledgement.
+	s.invalidateFrame()
+	if s.frameReady(1) || s.acknowledgeFrame(1, newKey.timestamp) {
+		t.Fatal("epoch invalidation retained frame readiness or accepted pre-invalidation boundary")
+	}
+	epochKey := &videoFrame{source: source, epoch: 1, size: 80, key: true, timestamp: 400}
+	if err := s.offerFrame(epochKey); err != nil {
+		t.Fatalf("post-invalidation keyframe rejected: %v", err)
+	}
+	sent, notice = s.markFrameSent(epochKey, s.frameGenerations[epochKey])
+	if !sent || !notice || s.frameReady(1) {
+		t.Fatal("post-invalidation keyframe did not require fresh presentation acknowledgement")
+	}
+	if !s.acknowledgeFrame(1, epochKey.timestamp) || !s.frameReady(1) {
+		t.Fatal("post-invalidation boundary did not restore frame readiness")
 	}
 }
