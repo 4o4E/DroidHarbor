@@ -34,7 +34,7 @@ type Manager struct {
 	changes     chan struct{}
 	mu          sync.RWMutex
 	workers     map[string]*worker
-	paused      map[string]bool
+	paused      map[string]int
 	wg          sync.WaitGroup
 	closeErrors []error
 }
@@ -57,7 +57,7 @@ type worker struct {
 
 func New(ctx context.Context, registry *devices.Registry, power, video *capture.Manager, preview *previews.Manager, client *adb.Client, logger *slog.Logger) *Manager {
 	lifetime, cancel := context.WithCancel(ctx)
-	m := &Manager{ctx: lifetime, cancel: cancel, registry: registry, power: power, video: video, previews: preview, adb: client, logger: logger, changes: make(chan struct{}, 1), workers: make(map[string]*worker), paused: make(map[string]bool)}
+	m := &Manager{ctx: lifetime, cancel: cancel, registry: registry, power: power, video: video, previews: preview, adb: client, logger: logger, changes: make(chan struct{}, 1), workers: make(map[string]*worker), paused: make(map[string]int)}
 	registry.BindRuntime(m.View, m.Notify)
 	m.wg.Add(1)
 	go m.loop()
@@ -110,13 +110,18 @@ func (m *Manager) syncLinks() {
 	m.mu.Lock()
 	for id, old := range m.workers {
 		current, online := selected[id]
-		if !online || current.link != old.link || old.ctx.Err() != nil || m.paused[id] {
+		if m.paused[id] > 0 {
+			// Pause owns cancellation; keep the retiring worker visible to other
+			// device cleanup until it finishes.
+			continue
+		}
+		if !online || current.link != old.link || old.ctx.Err() != nil {
 			old.cancel()
 			delete(m.workers, id)
 		}
 	}
 	for id, current := range selected {
-		if m.workers[id] != nil || m.ctx.Err() != nil || m.paused[id] {
+		if m.workers[id] != nil || m.ctx.Err() != nil || m.paused[id] > 0 {
 			continue
 		}
 		ctx, cancel := context.WithCancel(m.ctx)
@@ -139,7 +144,7 @@ func (m *Manager) syncLinks() {
 func (m *Manager) View(deviceID string) *devices.RuntimeInfo {
 	m.mu.RLock()
 	w := m.workers[deviceID]
-	if w == nil {
+	if w == nil || m.paused[deviceID] > 0 {
 		m.mu.RUnlock()
 		return nil
 	}

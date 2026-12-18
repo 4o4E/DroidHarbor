@@ -8,7 +8,7 @@ import { Input } from '@/components/ui/input'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { DevicePreview } from '@/devices/DevicePreview'
 import { DeviceMetrics } from '@/devices/DeviceMetrics'
-import { deviceDisplaySize, deviceName, deviceNeedsVerification, deviceStatus, type Device } from '@/lib/types'
+import { deviceDisplaySize, deviceName, deviceNeedsVerification, deviceRebootBlocked, deviceStatus, type Device } from '@/lib/types'
 import { useSystemPreferences } from '@/lib/queries'
 import { useErrorNotification } from '@/lib/notifications'
 import { openCompact } from '@/workbench/openCompact'
@@ -30,9 +30,14 @@ function isOffline(device: Device) {
   return device.connectionState !== 'online' && !deviceNeedsVerification(device)
 }
 function badgeVariant(device: Device): 'default' | 'secondary' | 'destructive' | 'outline' {
+  if (device.rebootState === 'rebooting' || device.rebootState === 'waiting_for_unlock') return 'secondary'
   if (isOffline(device) || device.allocationState === 'quarantined') return 'destructive'
   if (device.allocationState === 'leased' || device.allocationState === 'reclaiming') return 'secondary'
   return 'outline'
+}
+
+function canClaim(device: Device) {
+  return device.connectionState === 'online' && device.allocationState === 'available' && !deviceRebootBlocked(device)
 }
 
 export function DevicePool({ devices, diagnosticsReady, onOpen, onManage, onAdd, onSync, syncingDeviceId }: Props) {
@@ -50,7 +55,7 @@ export function DevicePool({ devices, diagnosticsReady, onOpen, onManage, onAdd,
   }, [devices, diagnosticsReady])
   const counts = useMemo(() => ({
     all: devices.length,
-    available: devices.filter(device => device.connectionState === 'online' && device.allocationState === 'available').length,
+    available: devices.filter(canClaim).length,
     leased: devices.filter(device => device.allocationState === 'leased').length,
     attention: devices.filter(device => problems.has(device.deviceId) || device.allocationState === 'reclaiming').length,
   }), [devices, problems])
@@ -58,7 +63,7 @@ export function DevicePool({ devices, diagnosticsReady, onOpen, onManage, onAdd,
     const normalized = query.trim().toLocaleLowerCase()
     return devices.filter(device => {
       const matchesFilter = filter === 'all' ||
-        (filter === 'available' && device.connectionState === 'online' && device.allocationState === 'available') ||
+        (filter === 'available' && canClaim(device)) ||
         (filter === 'leased' && device.allocationState === 'leased') ||
         (filter === 'offline' && isOffline(device)) ||
         (filter === 'attention' && (problems.has(device.deviceId) || device.allocationState === 'reclaiming'))

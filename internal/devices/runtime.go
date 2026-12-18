@@ -40,6 +40,9 @@ func (r *Registry) BindRuntime(view func(string) *RuntimeInfo, notify func()) {
 	r.runtimeView, r.runtimeNotify = view, notify
 }
 
+// BindRebootView binds the administrator-only reboot state before serving requests.
+func (r *Registry) BindRebootView(view func(string) string) { r.rebootView = view }
+
 func (r *Registry) PublishRuntime(deviceID string) {
 	r.mu.RLock()
 	bus := r.events

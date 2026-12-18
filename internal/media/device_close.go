@@ -5,11 +5,11 @@ import (
 	"errors"
 )
 
-// BlockDevice holds the no-new-viewer boundary through registration removal.
-// The caller releases it after committing removal or reporting cleanup failure.
+// BlockDevice retires current viewers and prevents new ones during a device
+// operation. Each caller holds its own block until it releases it.
 func (m *Manager) BlockDevice(ctx context.Context, deviceID string) (func(), error) {
 	m.mu.Lock()
-	m.closingDevices[deviceID] = true
+	m.closingDevices[deviceID]++
 	var all []*session
 	for _, s := range m.sessions {
 		if s.hub.deviceID == deviceID {
@@ -17,7 +17,13 @@ func (m *Manager) BlockDevice(ctx context.Context, deviceID string) (func(), err
 		}
 	}
 	m.mu.Unlock()
-	release := func() { m.mu.Lock(); delete(m.closingDevices, deviceID); m.mu.Unlock() }
+	release := func() {
+		m.mu.Lock()
+		if m.closingDevices[deviceID]--; m.closingDevices[deviceID] == 0 {
+			delete(m.closingDevices, deviceID)
+		}
+		m.mu.Unlock()
+	}
 	for _, s := range all {
 		s.beginEnd(nil)
 	}

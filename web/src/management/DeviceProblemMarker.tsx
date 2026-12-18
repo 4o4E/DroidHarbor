@@ -2,13 +2,16 @@ import { Tooltip } from '@base-ui/react/tooltip'
 import { TriangleAlert } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { copyToComputer } from '@/lib/copyToComputer'
-import { currentLinkError, type Device } from '@/lib/types'
+import { currentLinkError, rebootStatus, type Device } from '@/lib/types'
 
 // Unknown capabilities are not failures. Only include the public diagnostic
 // reasons; never serialize the device, transport addresses or raw ADB output.
 export function deviceProblemDetails(device: Device): string {
   const reasons = new Set<string>()
   const { connectionState, links } = device
+  if (device.rebootState === 'rebooting' || device.rebootState === 'waiting_for_unlock') return ''
+  const reboot = rebootStatus(device)
+  if (reboot) reasons.add(reboot)
   if (connectionState !== 'online') {
     if (connectionState === 'unauthorized') reasons.add('ADB 未授权。请解锁手机，确认调试授权。')
     if (links.some(link => link.connectionState === 'online')) {

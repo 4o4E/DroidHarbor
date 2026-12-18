@@ -37,6 +37,7 @@ type Server struct {
 	SessionTTL   time.Duration
 	Logger       *slog.Logger
 	ADB          *adb.Client
+	Reboot       deviceRebooter
 	Leases       *leases.Manager
 	Devices      *devices.Registry
 	TCPDiscovery *devices.TCPDiscovery
@@ -109,6 +110,7 @@ func (s *Server) Handler(static http.Handler) http.Handler {
 	mux.HandleFunc("POST /api/v1/devices/{id}/links/{linkId}/connect", s.connectDeviceLink)
 	mux.HandleFunc("POST /api/v1/devices/{id}/links/{linkId}/verify", s.verifyDeviceLink)
 	mux.HandleFunc("POST /api/v1/devices/{id}/refresh", s.refreshDevice)
+	mux.HandleFunc("POST /api/v1/devices/{id}/reboot", s.rebootDevice)
 	mux.HandleFunc("POST /api/v1/devices/{id}/recover", s.recoverDevice)
 	mux.HandleFunc("POST /api/v1/leases", s.claimLease)
 	mux.HandleFunc("GET /api/v1/leases/{id}", s.getLease)

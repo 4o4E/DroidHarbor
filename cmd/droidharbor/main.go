@@ -206,6 +206,7 @@ func runServe(ctx context.Context, ready func(), options serveOptions) (runErr e
 	var powerCaptureManager *capture.Manager
 	var audioCaptureManager *capture.Manager
 	var runtimeManager *deviceruntime.Manager
+	var rebootManager *deviceruntime.RebootManager
 	var manager *leases.Manager
 	var stateEvents *events.Bus
 	var previewManager *previews.Manager
@@ -216,6 +217,9 @@ func runServe(ctx context.Context, ready func(), options serveOptions) (runErr e
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cleanupCancel()
 		var failures []error
+		if rebootManager != nil {
+			rebootManager.Close()
+		}
 		if transferManager != nil {
 			failures = append(failures, transferManager.Close(cleanupCtx))
 		}
@@ -321,11 +325,19 @@ func runServe(ctx context.Context, ready func(), options serveOptions) (runErr e
 		release := func() { releasePower(); releaseMedia() }
 		return release, errors.Join(mediaErr, powerErr, captureManager.StopDevice(ctx, id), powerCaptureManager.StopDevice(ctx, id), audioCaptureManager.StopDevice(ctx, id), tunnels.Recover(ctx, id))
 	})
+	rebootManager = deviceruntime.NewRebootManager(runtimeCtx, registry, adbClient, manager, func(ctx context.Context, id string) (func(), error) {
+		releasePreviews, previewErr := previewManager.BlockDevice(ctx, id)
+		releaseMedia, mediaErr := mediaManager.BlockDevice(ctx, id)
+		releasePower, powerErr := runtimeManager.PauseDevice(ctx, id)
+		release := func() { releasePreviews(); releaseMedia(); releasePower() }
+		return release, errors.Join(previewErr, mediaErr, powerErr, captureManager.StopActiveDevice(ctx, id),
+			audioCaptureManager.StopActiveDevice(ctx, id), powerCaptureManager.StopActiveDevice(ctx, id), tunnels.Recover(ctx, id))
+	}, logger)
 	registry.Start(manager)
 	app := &platform.Server{
 		DB: db, Admin: credential, SessionTTL: options.sessionTTL, Logger: logger,
 		Leases: manager, Devices: registry, Connections: tunnels, Events: stateEvents, Previews: previewManager,
-		ADB: adbClient, Media: mediaManager, Transfers: transferManager, Cache: cache,
+		ADB: adbClient, Reboot: rebootManager, Media: mediaManager, Transfers: transferManager, Cache: cache,
 		TCPDiscovery: options.tcpDiscovery,
 	}
 	server := &http.Server{

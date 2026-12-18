@@ -564,6 +564,49 @@ paths:
         '409': {$ref: '#/components/responses/Error'}
         '422': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Error'}
+  /api/v1/devices/{id}/reboot:
+    parameters:
+      - $ref: '#/components/parameters/ID'
+    post:
+      operationId: rebootDevice
+      summary: 管理员确认并发送 Android 设备重启
+      description: 通过当前已核验的 ADB transport 发送一次 reboot 服务请求。关闭旧媒体和 ADB 通道，不结束或续期租约。202 表示 ADB 已受理，不代表手机已启动。回复丢失返回 ADB_RESULT_UNKNOWN，后台仍核对启动与锁屏，禁止重放。进度读取设备的 rebootState 和 connectionState。
+      security: [{adminSession: []}]
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [leaseGeneration, leased]
+              properties:
+                leaseGeneration: {type: integer, format: int64, minimum: 0, description: 管理员确认时读到的当前租约代次}
+                leased: {type: boolean, description: 确认时设备是否处于 leased 分配状态}
+      responses:
+        '202':
+          description: ADB 已接受重启请求，等待设备恢复
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deviceId, status]
+                properties:
+                  deviceId: {type: string}
+                  status: {const: accepted}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409':
+          $ref: '#/components/responses/Error'
+          description: REBOOT_LEASE_CHANGED（重新确认）或 DEVICE_REBOOT_IN_PROGRESS（等待恢复）
+        '422': {$ref: '#/components/responses/Error'}
+        '503':
+          $ref: '#/components/responses/Error'
+          description: 设备离线、ADB 不可用、会话清理失败、ADB 拒绝或 ADB 回复未确认；以错误 code 为准
   /api/v1/devices/{id}/preview:
     parameters:
       - $ref: '#/components/parameters/ID'
@@ -2000,6 +2043,10 @@ components:
         version: {type: string, description: 仅管理员可见的配置修改版本；不表示媒体或连接版本}
         maintenanceRequested: {type: boolean, description: 仅管理员可见}
         leaseGeneration: {type: integer, format: int64, minimum: 0, description: 仅管理员可见；分配确认绑定的任务代次，新任务递增}
+        rebootState:
+          type: string
+          enum: [rebooting, waiting_for_unlock, recovery_unconfirmed, not_observed]
+          description: 仅管理员可见；分别表示重启/启动中、已上线但需人工解锁、尚不能确认恢复、确认仍为原启动代次。恢复后省略该字段。
         displayInfo:
           $ref: '#/components/schemas/DeviceDisplayInfo'
           description: 仅管理员可见；按较新的有效屏幕或视频观测预布局

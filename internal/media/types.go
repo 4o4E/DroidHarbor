@@ -147,7 +147,7 @@ type Manager struct {
 	closed          bool
 	sessions        map[string]*session
 	hubs            map[string]*hub
-	closingDevices  map[string]bool
+	closingDevices  map[string]int
 	watcher         sync.WaitGroup
 	screenshotSlots chan struct{}
 }

@@ -7,7 +7,7 @@ import { VideoSurface } from '@/media/VideoSurface'
 import { useMediaSession } from '@/media/useMediaSession'
 import { useAuth } from '@/lib/auth'
 import { useDevices, useGlobalVideoSettings, usePlatformEvents, useSystemPreferences } from '@/lib/queries'
-import { deviceDisplaySize, deviceName, deviceNeedsVerification, deviceStatus, type Device, type SessionMode } from '@/lib/types'
+import { deviceDisplaySize, deviceName, deviceNeedsVerification, deviceRebootBlocked, deviceStatus, type Device, type SessionMode } from '@/lib/types'
 import { errorMessage } from '@/lib/api'
 import { downloadScreenshot } from '@/lib/screenshots'
 import { useErrorNotification, useVideoFallbackNotifications } from '@/lib/notifications'
@@ -64,7 +64,8 @@ function CompactSession({ device, mode, scale, onScaleChange }: { device: Device
   const screenAreaRef = useRef<HTMLDivElement | null>(null)
   const [availableArea, setAvailableArea] = useState({ width: 0, height: 0 })
   const session = useMediaSession(device.deviceId, mode, initialized && sessionAllowed)
-  const canControl = mode === 'control' && session.status === 'connected' && session.ready && !!session.sessionId
+  const rebootBlocked = deviceRebootBlocked(device)
+  const canControl = !rebootBlocked && mode === 'control' && session.status === 'connected' && session.ready && !!session.sessionId
   const savedSize = deviceDisplaySize(device)
   const savedRatio = savedSize ? savedSize.width / savedSize.height : 0
   const ratio = session.width > 0 && session.height > 0 ? session.width / session.height : savedRatio
@@ -140,7 +141,7 @@ function CompactSession({ device, mode, scale, onScaleChange }: { device: Device
           <div className="phone-toolbar" style={{ width: PHONE_TOOLBAR_WIDTH }} aria-label="小窗操作">
             <div className="phone-toolbar-actions">
             <Button size="icon-sm" variant="ghost" disabled={!session.sessionId} aria-label="截图" title="截图" onClick={() => void screenshot()}><Camera /></Button>
-            <Button size="icon-sm" variant="ghost" disabled={device.connectionState !== 'online'} aria-label="重新连接视频" title="重新连接视频" onClick={() => { setSessionAllowed(false); window.setTimeout(() => setSessionAllowed(true), 0) }}><RotateCw /></Button>
+            <Button size="icon-sm" variant="ghost" disabled={rebootBlocked || device.connectionState !== 'online'} aria-label="重新连接视频" title="重新连接视频" onClick={() => { setSessionAllowed(false); window.setTimeout(() => setSessionAllowed(true), 0) }}><RotateCw /></Button>
             {preferences.data && <WindowScaleButton scales={preferences.data.windowScales} value={scale ?? preferences.data.windowScales[0]} disabled={!ratio} onChange={resizeWindow} />}
             </div>
             <div className="phone-toolbar-navigation">
@@ -151,8 +152,8 @@ function CompactSession({ device, mode, scale, onScaleChange }: { device: Device
             </div>
           </div>
           <div className="phone-frame" style={{ width: ratio ? frameWidth : '100%', height: ratio ? frameHeight : '100%' }} aria-label="设备画面">
-            <VideoSurface session={session} mode={mode} className="size-full" />
-            {!session.ready && <div className="phone-placeholder"><Empty><EmptyHeader><EmptyMedia variant="icon">{device.connectionState === 'online' ? <Monitor /> : <Unplug />}</EmptyMedia><EmptyTitle>{needsVerification ? '设备待核验' : device.connectionState === 'online' ? session.status === 'recovering' ? '正在恢复视频' : session.status === 'failed' ? '视频连接失败' : '等待设备画面' : '设备已离线'}</EmptyTitle><EmptyDescription>{needsVerification ? '在主页面完成手机授权和刷新后即可投屏。' : deviceStatus(device)}</EmptyDescription></EmptyHeader></Empty></div>}
+            <VideoSurface session={session} mode={mode} paused={rebootBlocked} className="size-full" />
+            {(rebootBlocked || !session.ready) && <div className="phone-placeholder"><Empty><EmptyHeader><EmptyMedia variant="icon">{device.connectionState === 'online' ? <Monitor /> : <Unplug />}</EmptyMedia><EmptyTitle>{rebootBlocked ? deviceStatus(device) : needsVerification ? '设备待核验' : device.connectionState === 'online' ? session.status === 'recovering' ? '正在恢复视频' : session.status === 'failed' ? '视频连接失败' : '等待设备画面' : '设备已离线'}</EmptyTitle><EmptyDescription>{device.rebootState === 'waiting_for_unlock' ? '请在手机上解锁，画面将自动恢复。' : !rebootBlocked && (needsVerification ? '在主页面完成手机授权和刷新后即可投屏。' : deviceStatus(device))}</EmptyDescription></EmptyHeader></Empty></div>}
           </div>
         </div>
       </section>

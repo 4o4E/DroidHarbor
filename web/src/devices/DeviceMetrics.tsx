@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react'
 import { Battery, BatteryCharging, Cpu, MemoryStick, Thermometer } from 'lucide-react'
 import { cn } from 'cn'
-import { currentLinkError, type Device } from '@/lib/types'
+import { currentLinkError, deviceRebootBlocked, type Device } from '@/lib/types'
 import { useErrorNotification } from '@/lib/notifications'
 
 export function useDeviceRuntimeNotification(device: Device) {
-  const issues = device.connectionState === 'online'
+  const issues = device.connectionState === 'online' && !deviceRebootBlocked(device)
     ? [...(device.runtime?.issues ?? []).map(issue => issue.message), currentLinkError(device)].filter(Boolean)
     : []
   useErrorNotification(`${device.displayName}设备诊断`, issues.join('；'))
@@ -15,7 +15,7 @@ export function useDeviceRuntimeNotification(device: Device) {
 // fault is reported without tearing down another healthy viewing connection.
 export function useInitializedDevice(device: Device) {
   const [acceptedDevice, setAcceptedDevice] = useState('')
-  const online = device.connectionState === 'online'
+  const online = device.connectionState === 'online' && !deviceRebootBlocked(device)
   const powerActive = device.runtime?.powerState === 'active'
   useEffect(() => {
     if (!online) setAcceptedDevice('')

@@ -64,6 +64,7 @@ type Manager struct {
 	recovering          map[string]*recoveryCall
 	pendingRecovery     map[string]struct{}
 	blockedDevices      map[string]struct{}
+	rebootingDevices    map[string]struct{}
 	resourceFailures    map[string]struct{}
 	maintenanceFailures map[string]struct{}
 	nextGrant           uint64
@@ -142,6 +143,7 @@ func New(ctx context.Context, db *sql.DB, source DeviceSource, logger *slog.Logg
 		recovering:          make(map[string]*recoveryCall),
 		pendingRecovery:     make(map[string]struct{}),
 		blockedDevices:      make(map[string]struct{}),
+		rebootingDevices:    make(map[string]struct{}),
 		resourceFailures:    make(map[string]struct{}),
 		maintenanceFailures: make(map[string]struct{}),
 	}

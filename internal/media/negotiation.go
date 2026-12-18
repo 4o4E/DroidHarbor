@@ -10,7 +10,7 @@ import (
 // Capture bootstrap and SDP/ICE preparation have independent I/O. Join still
 // waits for both, and cancels/closes a prepared peer if capture startup fails.
 func (m *Manager) preparePeerAndCapture(ctx context.Context, s *session, offer string) (*rtc.Peer, error) {
-	workCtx, cancel := context.WithCancelCause(m.ctx)
+	workCtx, cancel := context.WithCancelCause(s.ctx)
 	stopRequest := context.AfterFunc(ctx, func() { cancel(ctx.Err()) })
 	defer func() { stopRequest(); cancel(nil) }()
 	acceptCtx, stopAccept := context.WithTimeout(workCtx, negotiationTimeout)

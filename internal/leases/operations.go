@@ -738,6 +738,9 @@ func (m *Manager) Grant(ctx context.Context, principal Principal, leaseID string
 		m.expireLocked(ctx)
 		return nil, ErrLeaseEnded
 	}
+	if _, rebooting := m.rebootingDevices[state.lease.DeviceID]; rebooting {
+		return nil, ErrDeviceRebooting
+	}
 	links := m.source.OnlineLinks()
 	var current Link
 	found := false
@@ -822,6 +825,10 @@ func (m *Manager) Check(leaseID string, generation int64, bootID string) error {
 		m.expireLocked(m.ctx)
 		m.mu.Unlock()
 		return ErrLeaseEnded
+	}
+	if _, rebooting := m.rebootingDevices[state.lease.DeviceID]; rebooting {
+		m.mu.Unlock()
+		return ErrDeviceRebooting
 	}
 	current := m.source.HasLink(state.link)
 	expirationCheck := m.now()

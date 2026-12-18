@@ -5,7 +5,7 @@ import { Button } from '@/components/ui/button'
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
 import { VideoSurface } from '@/media/VideoSurface'
 import type { MediaSession } from '@/media/types'
-import { deviceDisplaySize, deviceNeedsVerification, type Device, type SessionMode } from '@/lib/types'
+import { deviceDisplaySize, deviceNeedsVerification, deviceRebootBlocked, type Device, type SessionMode } from '@/lib/types'
 import { errorMessage } from '@/lib/api'
 import { PHONE_TOOLBAR_WIDTH } from './compactWindowSize'
 import { downloadScreenshot } from '@/lib/screenshots'
@@ -22,7 +22,8 @@ export function PhoneView({ device, mode, session, availableArea, stateLabel, on
   const [rotatingPhone, setRotatingPhone] = useState(false)
   const phoneRotation = useRef<{ landscape: boolean; timer?: number; observed: boolean; cancelled: boolean } | null>(null)
   const needsVerification = deviceNeedsVerification(device)
-  const canControl = mode === 'control' && session.status === 'connected' && session.ready && !!session.sessionId
+  const rebootBlocked = deviceRebootBlocked(device)
+  const canControl = !rebootBlocked && mode === 'control' && session.status === 'connected' && session.ready && !!session.sessionId
   const savedSize = deviceDisplaySize(device)
   const width = session.width || savedSize?.width || 0
   const height = session.height || savedSize?.height || 0
@@ -97,7 +98,7 @@ export function PhoneView({ device, mode, session, availableArea, stateLabel, on
       <Button size="icon-sm" variant="ghost" disabled={!session.ready} aria-label={paused ? '继续画面' : '暂停画面'} aria-pressed={paused} title={paused ? '继续画面' : '暂停画面'} onClick={() => setPaused(current => !current)}>{paused ? <Play /> : <Pause />}</Button>
       <Button size="icon-sm" variant="ghost" disabled={!session.sessionId} aria-label="截图" title="截图" onClick={() => void takeScreenshot()}><Camera /></Button>
       <Button size="icon-sm" variant="ghost" disabled={!canControl || actionBusy} aria-label="重置视频" title="重置视频" onClick={() => void runCommand('resetVideo')}><RefreshCw /></Button>
-      <Button size="icon-sm" variant="ghost" disabled={device.connectionState !== 'online'} aria-label="重新连接视频" title="重新连接视频" onClick={onReconnect}><RotateCw /></Button>
+      <Button size="icon-sm" variant="ghost" disabled={rebootBlocked || device.connectionState !== 'online'} aria-label="重新连接视频" title="重新连接视频" onClick={onReconnect}><RotateCw /></Button>
       </div>
       <div className="phone-toolbar-navigation">
       <PreviewAudio session={session} mode={mode} />
@@ -106,6 +107,6 @@ export function PhoneView({ device, mode, session, availableArea, stateLabel, on
       <Button size="icon-sm" variant="ghost" disabled={!canControl || actionBusy} aria-label="最近任务" title="最近任务" onClick={() => void runCommand('recent')}><Square /></Button>
       </div>
     </div>
-    <div className="phone-frame" style={{ width: ratio ? frameWidth : '100%', height: ratio ? frameHeight : '100%' }}><VideoSurface session={session} mode={mode} rotation={displayRotation} mirrored={mirrored} paused={paused} className="size-full" />{!session.hasFrame && <div className="phone-placeholder"><Empty><EmptyHeader><EmptyMedia variant="icon">{device.connectionState !== 'online' ? <Unplug /> : <Monitor />}</EmptyMedia><EmptyTitle>{needsVerification ? '设备待核验' : device.connectionState !== 'online' ? '设备当前不可用' : session.status === 'recovering' ? '正在恢复视频' : session.status === 'failed' ? '视频连接失败' : '等待设备画面'}</EmptyTitle><EmptyDescription>{needsVerification ? '在设备池刷新并完成手机授权后即可投屏。' : stateLabel}</EmptyDescription></EmptyHeader></Empty></div>}</div>
+    <div className="phone-frame" style={{ width: ratio ? frameWidth : '100%', height: ratio ? frameHeight : '100%' }}><VideoSurface session={session} mode={mode} rotation={displayRotation} mirrored={mirrored} paused={paused || rebootBlocked} className="size-full" />{(rebootBlocked || !session.hasFrame) && <div className="phone-placeholder"><Empty><EmptyHeader><EmptyMedia variant="icon">{device.connectionState !== 'online' ? <Unplug /> : <Monitor />}</EmptyMedia><EmptyTitle>{rebootBlocked ? stateLabel : needsVerification ? '设备待核验' : device.connectionState !== 'online' ? '设备当前不可用' : session.status === 'recovering' ? '正在恢复视频' : session.status === 'failed' ? '视频连接失败' : '等待设备画面'}</EmptyTitle><EmptyDescription>{device.rebootState === 'waiting_for_unlock' ? '请在手机上解锁，画面将自动恢复。' : !rebootBlocked && (needsVerification ? '在设备池刷新并完成手机授权后即可投屏。' : stateLabel)}</EmptyDescription></EmptyHeader></Empty></div>}</div>
   </div>
 }

@@ -80,6 +80,7 @@ type Registry struct {
 	events         *events.Bus
 	runtimeView    func(string) *RuntimeInfo
 	runtimeNotify  func()
+	rebootView     func(string) string
 
 	mutations            sync.Mutex
 	displayMu            sync.Mutex

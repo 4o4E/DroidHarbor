@@ -78,6 +78,8 @@ func (s *Server) previewError(w http.ResponseWriter, r *http.Request, err error)
 		s.fail(w, r, 503, "PREVIEW_RATE_LIMITED", "预览采集频率受限，请稍后重试", err)
 	case errors.Is(err, previews.ErrCapacity):
 		s.fail(w, r, 503, "PREVIEW_BUSY", "预览处理容量已满", err)
+	case errors.Is(err, previews.ErrDevicePaused):
+		s.fail(w, r, 503, "DEVICE_UNAVAILABLE", "设备预览已暂停", err)
 	case errors.Is(err, previews.ErrLinkChanged):
 		s.fail(w, r, 503, "DEVICE_UNAVAILABLE", "设备链路已变化，请重新请求", err)
 	case errors.Is(err, previews.ErrInputTooLarge), errors.Is(err, previews.ErrImageTooLarge), errors.Is(err, previews.ErrInvalidImage):

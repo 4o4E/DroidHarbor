@@ -209,6 +209,9 @@ func (m *Manager) Claim(ctx context.Context, bearer string, request ClaimRequest
 		if _, blocked := m.blockedDevices[device.id]; blocked {
 			continue
 		}
+		if _, rebooting := m.rebootingDevices[device.id]; rebooting {
+			continue
+		}
 		deviceLinks := linksByDevice[device.id]
 		if len(deviceLinks) == 0 {
 			continue

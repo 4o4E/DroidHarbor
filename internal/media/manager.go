@@ -22,7 +22,7 @@ func New(ctx context.Context, deps Dependencies) *Manager {
 		cancel:          cancel,
 		sessions:        make(map[string]*session),
 		hubs:            make(map[string]*hub),
-		closingDevices:  make(map[string]bool),
+		closingDevices:  make(map[string]int),
 		screenshotSlots: make(chan struct{}, 2),
 	}
 	m.watcher.Add(1)
@@ -102,7 +102,13 @@ func (m *Manager) Join(ctx context.Context, owner, deviceID, mode, offer string)
 		commands: make(chan []byte, 64), output: make(chan []byte, 64), done: make(chan struct{}),
 	}
 	m.mu.Lock()
-	if m.closed || m.closingDevices[deviceID] || len(m.sessions) >= maxSessions {
+	if m.closingDevices[deviceID] > 0 {
+		m.mu.Unlock()
+		cancel()
+		cancelInteraction()
+		return SessionSnapshot{}, problem(503, "DEVICE_UNAVAILABLE", "设备正在暂停媒体会话")
+	}
+	if m.closed || len(m.sessions) >= maxSessions {
 		m.mu.Unlock()
 		cancel()
 		cancelInteraction()
@@ -123,6 +129,10 @@ func (m *Manager) Join(ctx context.Context, owner, deviceID, mode, offer string)
 	m.mu.Unlock()
 
 	h.changeMu.Lock()
+	if s.ctx.Err() != nil {
+		h.changeMu.Unlock()
+		return SessionSnapshot{}, problem(503, "DEVICE_UNAVAILABLE", "媒体会话在建立前已结束")
+	}
 	h.mu.Lock()
 	h.members[s.id] = s
 	h.mu.Unlock()
@@ -132,6 +142,9 @@ func (m *Manager) Join(ctx context.Context, owner, deviceID, mode, offer string)
 	}
 	h.changeMu.Unlock()
 	if err != nil {
+		if s.ctx.Err() != nil {
+			return SessionSnapshot{}, problem(503, "DEVICE_UNAVAILABLE", "媒体会话在建立时已结束")
+		}
 		s.beginEnd(err)
 		return SessionSnapshot{}, err
 	}

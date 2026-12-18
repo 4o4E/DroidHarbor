@@ -60,7 +60,8 @@ type cacheEntry struct {
 }
 
 type flight struct {
-	done chan struct{}
+	done   chan struct{}
+	cancel context.CancelFunc
 	result
 }
 
@@ -77,6 +78,7 @@ type Manager struct {
 	entries   map[cacheKey]cacheEntry
 	lastStart map[cacheKey]time.Time
 	flights   map[cacheKey]*flight
+	blocked   map[string]bool
 	cacheSize int
 	wg        sync.WaitGroup
 }
@@ -85,7 +87,7 @@ func New(ctx context.Context, source Source, client *adb.Client) *Manager {
 	lifetime, cancel := context.WithCancel(ctx)
 	m := &Manager{ctx: lifetime, cancel: cancel, source: source, client: client,
 		entries: make(map[cacheKey]cacheEntry), lastStart: make(map[cacheKey]time.Time),
-		flights: make(map[cacheKey]*flight)}
+		flights: make(map[cacheKey]*flight), blocked: make(map[string]bool)}
 	m.wg.Add(1)
 	go m.evictLoop()
 	return m
@@ -100,6 +102,10 @@ func (m *Manager) Cached(ctx context.Context, deviceID string) (Snapshot, error)
 	}
 	key := cacheKey{link: link}
 	m.mu.Lock()
+	if m.blocked[deviceID] {
+		m.mu.Unlock()
+		return Snapshot{}, ErrDevicePaused
+	}
 	entry, found := m.entries[key]
 	if found {
 		entry.lastUsed = time.Now()
@@ -127,6 +133,10 @@ func (m *Manager) Get(ctx context.Context, deviceID string) (Snapshot, error) {
 		return Snapshot{}, errors.New("preview manager closed")
 	}
 	now := time.Now()
+	if m.blocked[deviceID] {
+		m.mu.Unlock()
+		return Snapshot{}, ErrDevicePaused
+	}
 	if cached, ok := m.entries[key]; ok {
 		if now.Sub(cached.startedAt) < minInterval {
 			cached.lastUsed = now
@@ -155,12 +165,13 @@ func (m *Manager) Get(ctx context.Context, deviceID string) (Snapshot, error) {
 			return Snapshot{}, ErrCapacity
 		}
 	}
-	pending := &flight{done: make(chan struct{})}
+	workCtx, cancel := context.WithTimeout(m.ctx, 10*time.Second)
+	pending := &flight{done: make(chan struct{}), cancel: cancel}
 	m.flights[key] = pending
 	m.lastStart[key] = now
 	m.wg.Add(1)
 	m.mu.Unlock()
-	go m.capture(key, link, linkCtx, pending)
+	go m.capture(workCtx, key, link, linkCtx, pending)
 
 	select {
 	case <-ctx.Done():
@@ -179,7 +190,12 @@ func (m *Manager) Validate(ctx context.Context, snapshot Snapshot) bool {
 
 func (m *Manager) isSelected(ctx context.Context, expected leases.Link) bool {
 	current, _, err := m.source.ReadLink(ctx, expected.DeviceID)
-	return err == nil && current == expected && m.source.HasLink(expected)
+	if err != nil || current != expected || !m.source.HasLink(expected) {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return !m.blocked[expected.DeviceID]
 }
 
 func (m *Manager) validate(ctx context.Context, link leases.Link, snapshot Snapshot, prior error) (Snapshot, error) {
@@ -195,11 +211,10 @@ func (m *Manager) validate(ctx context.Context, link leases.Link, snapshot Snaps
 	return snapshot, nil
 }
 
-func (m *Manager) capture(key cacheKey, link leases.Link, linkCtx context.Context, pending *flight) {
+func (m *Manager) capture(workCtx context.Context, key cacheKey, link leases.Link, linkCtx context.Context, pending *flight) {
 	defer m.wg.Done()
-	workCtx, cancel := context.WithTimeout(m.ctx, 10*time.Second)
-	stop := context.AfterFunc(linkCtx, cancel)
-	defer func() { stop(); cancel() }()
+	stop := context.AfterFunc(linkCtx, pending.cancel)
+	defer func() { stop(); pending.cancel() }()
 
 	startedAt := time.Now()
 	m.mu.Lock()
@@ -216,7 +231,7 @@ func (m *Manager) capture(key cacheKey, link leases.Link, linkCtx context.Contex
 	}
 	m.mu.Lock()
 	pending.err = err
-	if err == nil && !m.closed {
+	if err == nil && !m.closed && !m.blocked[link.DeviceID] {
 		if len(pending.snapshot.JPEG) > maxCacheBytes {
 			pending.err = ErrCapacity
 		} else {
@@ -368,6 +383,7 @@ func (m *Manager) Close() error {
 var (
 	ErrRateLimited   = diagnostics.New("preview capture rate limited")
 	ErrNotReady      = diagnostics.New("initial device cover is not available")
+	ErrDevicePaused  = diagnostics.New("device preview is paused")
 	ErrCapacity      = diagnostics.New("preview capacity exhausted")
 	ErrLinkChanged   = diagnostics.New("device link changed during preview")
 	ErrInputTooLarge = diagnostics.New("screenshot exceeds encoded input limit")

@@ -34,6 +34,7 @@ type View struct {
 	Links                []LinkView   `json:"links,omitempty"`
 	DisplayInfo          *DisplayInfo `json:"displayInfo,omitempty"`
 	Runtime              *RuntimeInfo `json:"runtime,omitempty"`
+	RebootState          string       `json:"rebootState,omitempty"`
 }
 
 type Discovered struct {
@@ -229,9 +230,14 @@ func (r *Registry) List(ctx context.Context, admin bool) ([]View, bool, error) {
 		}
 	}
 	r.mu.RUnlock()
-	if admin && r.runtimeView != nil {
+	if admin {
 		for index := range result {
-			result[index].Runtime = r.runtimeView(result[index].ID)
+			if r.runtimeView != nil {
+				result[index].Runtime = r.runtimeView(result[index].ID)
+			}
+			if r.rebootView != nil {
+				result[index].RebootState = r.rebootView(result[index].ID)
+			}
 		}
 	}
 	return result, ready, nil

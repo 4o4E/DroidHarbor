@@ -270,6 +270,30 @@ func (c *Client) Open(ctx context.Context, transportID uint64, service string, a
 	if authorize == nil {
 		return nil, errors.New("ADB service authorization is required")
 	}
+	conn, err := c.openTransport(ctx, transportID, authorize)
+	if err != nil {
+		return nil, err
+	}
+	fail := func(err error) (net.Conn, error) {
+		_ = conn.Close()
+		return nil, err
+	}
+	if err := writeService(conn, service); err != nil {
+		return fail(diagnostics.WrapStage("adb.open.write_service", err))
+	}
+	if err := readStatus(conn); err != nil {
+		return fail(diagnostics.WrapStage("adb.open.select_service", err))
+	}
+	if err := ctx.Err(); err != nil {
+		return fail(err)
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		return fail(err)
+	}
+	return conn, nil
+}
+
+func (c *Client) openTransport(ctx context.Context, transportID uint64, authorize func() error) (*cancelConn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -287,7 +311,7 @@ func (c *Client) Open(ctx context.Context, transportID uint64, service string, a
 		return authorize()
 	})
 	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	fail := func(err error) (net.Conn, error) {
+	fail := func(err error) (*cancelConn, error) {
 		stopCancel()
 		_ = conn.Close()
 		return nil, err
@@ -300,18 +324,6 @@ func (c *Client) Open(ctx context.Context, transportID uint64, service string, a
 	}
 	if err := readStatus(conn); err != nil {
 		return fail(diagnostics.WrapStage("adb.open.select_transport", err))
-	}
-	if err := writeService(conn, service); err != nil {
-		return fail(diagnostics.WrapStage("adb.open.write_service", err))
-	}
-	if err := readStatus(conn); err != nil {
-		return fail(diagnostics.WrapStage("adb.open.select_service", err))
-	}
-	if err := ctx.Err(); err != nil {
-		return fail(err)
-	}
-	if err := conn.SetDeadline(time.Time{}); err != nil {
-		return fail(err)
 	}
 	return &cancelConn{Conn: conn, stop: stopCancel}, nil
 }
@@ -475,6 +487,8 @@ func writeService(w io.Writer, service string) error {
 	return err
 }
 
+type requestRejected struct{ error }
+
 func readStatus(conn net.Conn) error {
 	var status [4]byte
 	if _, err := io.ReadFull(conn, status[:]); err != nil {
@@ -493,13 +507,13 @@ func readStatus(conn net.Conn) error {
 		reason := strings.TrimSpace(string(message))
 		switch {
 		case reason == "device offline":
-			return diagnostics.New("ADB rejected request: device offline")
+			return requestRejected{diagnostics.New("ADB rejected request: device offline")}
 		case reason == "device unauthorized." || strings.HasPrefix(reason, "device unauthorized. "):
-			return diagnostics.New("ADB rejected request: device unauthorized")
+			return requestRejected{diagnostics.New("ADB rejected request: device unauthorized")}
 		case reason == "no devices/emulators found" || (strings.HasPrefix(reason, "device '") && strings.HasSuffix(reason, "' not found")):
-			return diagnostics.New("ADB rejected request: device not found")
+			return requestRejected{diagnostics.New("ADB rejected request: device not found")}
 		default:
-			return diagnostics.New("ADB returned FAIL (details withheld)")
+			return requestRejected{diagnostics.New("ADB returned FAIL (details withheld)")}
 		}
 	default:
 		return diagnostics.New("ADB server returned a status other than OKAY or FAIL")

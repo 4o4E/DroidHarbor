@@ -48,7 +48,7 @@ func (r *Registry) ReadLink(ctx context.Context, deviceID string) (leases.Link, 
 		return leases.Link{}, nil, &Error{Code: "DEVICE_UNAVAILABLE", Message: "设备状态暂不可用", Status: 503, Cause: err}
 	}
 	if !ready {
-		return leases.Link{}, nil, &Error{Code: "DEVICE_UNAVAILABLE", Message: "设备发现服务暂不可用", Status: 503}
+		return leases.Link{}, nil, &Error{Code: "ADB_UNAVAILABLE", Message: "ADB 设备发现服务暂不可用", Status: 503}
 	}
 	return leases.Link{}, nil, &Error{Code: "DEVICE_UNAVAILABLE", Message: "设备当前不可用", Status: 503}
 }

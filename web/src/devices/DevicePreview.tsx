@@ -3,7 +3,7 @@ import { ImageOff, MonitorSmartphone, Unplug } from 'lucide-react'
 import { cn } from 'cn'
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
 import { errorMessage } from '@/lib/api'
-import { deviceDisplaySize, type Device } from '@/lib/types'
+import { deviceDisplaySize, deviceRebootBlocked, rebootStatus, type Device } from '@/lib/types'
 import { useErrorNotification } from '@/lib/notifications'
 import { useDevicePreview, type DevicePreviewFrame } from './useDevicePreview'
 
@@ -22,7 +22,7 @@ export function DevicePreview({ device, compact = false, videoRef, videoReady = 
   const [documentVisible, setDocumentVisible] = useState(() => typeof document !== 'undefined' && document.visibilityState === 'visible')
   const [lastFrame, setLastFrame] = useState<{ deviceId: string; linkSignature: string; capturedAt: string; linkGeneration: string }>()
   const [videoFrameIdentity, setVideoFrameIdentity] = useState('')
-  const online = device.connectionState === 'online'
+  const online = device.connectionState === 'online' && !deviceRebootBlocked(device)
   const displaySize = deviceDisplaySize(device)
   const linkSignature = JSON.stringify(device.links
     .map(({ linkId, kind, endpoint, connectionState, identityVerified }) => [linkId, kind, endpoint, connectionState, identityVerified] as const)
@@ -230,8 +230,9 @@ function LivePreview({ device, compact, linkSignature, enabled, poll, onPreviewF
 function PreviewStatus({ device, compact }: { device: Device; compact: boolean }) {
   const offline = device.connectionState === 'offline'
   const unauthorized = device.connectionState === 'unauthorized'
-  const title = offline ? '设备离线' : unauthorized ? '设备未授权' : '预览已暂停'
-  const description = offline
+  const title = deviceRebootBlocked(device) ? rebootStatus(device) : offline ? '设备离线' : unauthorized ? '设备未授权' : '预览已暂停'
+  const description = device.rebootState === 'waiting_for_unlock' ? '请在手机上解锁，预览将自动恢复'
+    : offline
     ? '连接恢复后更新画面'
     : unauthorized
       ? '检查设备连接权限后重试'
@@ -249,7 +250,7 @@ function PreviewStatus({ device, compact }: { device: Device; compact: boolean }
 
 function PreviewFooter({ device, active, capturedAt }: { device: Device; active: boolean; capturedAt?: string }) {
   const updatedAt = capturedAt ? new Date(capturedAt).toLocaleTimeString('zh-CN') : '—'
-  const label = device.connectionState !== 'online'
+  const label = device.connectionState !== 'online' || deviceRebootBlocked(device)
     ? '暂停更新'
     : active
       ? '每 5 秒更新'
