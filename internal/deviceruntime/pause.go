@@ -21,6 +21,7 @@ func (m *Manager) PauseDevice(ctx context.Context, deviceID string) (func(), err
 	if w != nil {
 		select {
 		case <-w.done:
+			return release, w.powerStopErr
 		case <-ctx.Done():
 			return release, ctx.Err()
 		}

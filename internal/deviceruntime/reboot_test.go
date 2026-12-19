@@ -185,6 +185,33 @@ func TestRebootKeepsSessionsPausedAcrossOfflineStartupAndLock(t *testing.T) {
 	}
 }
 
+func TestRebootStopsBeforeDispatchIfPowerCleanupFailed(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	power := &worker{ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	runtime := &Manager{
+		workers: map[string]*worker{"phone": power},
+		paused:  make(map[string]int),
+		changes: make(chan struct{}, 1),
+	}
+	cleanupErr := errors.New("power process cleanup incomplete")
+	go func() {
+		<-ctx.Done()
+		power.powerStopErr = cleanupErr
+		close(power.done)
+	}()
+	fixture := &rebootFixture{command: func(uint64) error { return nil }}
+	m := newRebootTest(t, fixture, runtime.PauseDevice)
+	err := m.Reboot(context.Background(), "phone", 0, false, func(context.Context) error { return nil })
+	var failure *devices.Error
+	if !errors.As(err, &failure) || failure.Code != "REBOOT_CLEANUP_FAILED" || !errors.Is(failure.Cause, cleanupErr) {
+		t.Fatalf("power cleanup failure lost: %v", err)
+	}
+	if fixture.calls.Load() != 0 || m.view("phone") != "" || runtime.paused["phone"] != 0 {
+		t.Fatal("incomplete cleanup dispatched reboot or left device suspended")
+	}
+}
+
 func TestRebootReportsFailureWithoutDispatchOrReplay(t *testing.T) {
 	for _, tc := range []struct {
 		name               string

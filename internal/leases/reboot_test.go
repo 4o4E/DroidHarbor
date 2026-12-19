@@ -21,17 +21,28 @@ func TestRebootReservationRetiresGrantsWithoutEndingLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = manager.ReserveDeviceReboot(ctx, lease.DeviceID, lease.Generation-1, true); !errors.Is(err, ErrRebootLeaseChanged) || grant.Check() != nil {
+	if _, err = manager.ReserveDeviceReboot(ctx, lease.DeviceID, lease.Generation-1, true); !errors.Is(err, ErrRebootLeaseChanged) || grant.Check() != nil {
 		t.Fatalf("stale confirmation affected the current task: %v", err)
 	}
-	check, release, err := manager.ReserveDeviceReboot(ctx, lease.DeviceID, lease.Generation, true)
+	preflight, err := manager.ReserveDeviceReboot(ctx, lease.DeviceID, lease.Generation, true)
 	if err != nil {
+		t.Fatal(err)
+	}
+	preflight.Release()
+	if err := grant.Check(); err != nil {
+		t.Fatalf("aborted preflight broke the task connection: %v", err)
+	}
+	reservation, err := manager.ReserveDeviceReboot(ctx, lease.DeviceID, lease.Generation, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reservation.BeginCleanup(); err != nil {
 		t.Fatal(err)
 	}
 	if grant.Err() == nil {
 		t.Fatal("old ADB grant was not canceled")
 	}
-	if _, _, err = manager.ReserveDeviceReboot(ctx, lease.DeviceID, lease.Generation, true); !errors.Is(err, ErrDeviceRebooting) {
+	if _, err = manager.ReserveDeviceReboot(ctx, lease.DeviceID, lease.Generation, true); !errors.Is(err, ErrDeviceRebooting) {
 		t.Fatalf("concurrent reboot: %v", err)
 	}
 	source.setLinks()
@@ -39,7 +50,7 @@ func TestRebootReservationRetiresGrantsWithoutEndingLease(t *testing.T) {
 	if err != nil || active.Status != LeaseActive || !active.ExpiresAt.Equal(lease.ExpiresAt) {
 		t.Fatalf("offline changed lease: %+v, %v", active, err)
 	}
-	if err = check(); err != nil {
+	if err = reservation.Check(); err != nil {
 		t.Fatal(err)
 	}
 	newLink := grant.Link()
@@ -49,7 +60,7 @@ func TestRebootReservationRetiresGrantsWithoutEndingLease(t *testing.T) {
 	if _, err = manager.Grant(ctx, principal, lease.ID); !errors.Is(err, ErrDeviceRebooting) {
 		t.Fatalf("ADB grant issued during recovery: %v", err)
 	}
-	release()
+	reservation.Release()
 	replacement, err := manager.Grant(ctx, principal, lease.ID)
 	if err != nil || replacement.Link() != newLink || grant.Err() == nil {
 		t.Fatalf("new connection did not use verified replacement: %v, %v", replacement, err)
@@ -59,7 +70,7 @@ func TestRebootReservationRetiresGrantsWithoutEndingLease(t *testing.T) {
 func TestRebootReservationDeniesNewClaimsAndDetectsReleaseBeforeDispatch(t *testing.T) {
 	manager, _, _, _, bearer := newLeaseTestManager(t, 1)
 	ctx := context.Background()
-	_, release, err := manager.ReserveDeviceReboot(ctx, "a", 0, false)
+	idle, err := manager.ReserveDeviceReboot(ctx, "a", 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +79,7 @@ func TestRebootReservationDeniesNewClaimsAndDetectsReleaseBeforeDispatch(t *test
 	if _, err := manager.Claim(ctx, bearer, request); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("claimed device during reboot: %v", err)
 	}
-	release()
+	idle.Release()
 	lease, err := manager.Claim(ctx, bearer, request)
 	if err != nil {
 		t.Fatal(err)
@@ -77,15 +88,18 @@ func TestRebootReservationDeniesNewClaimsAndDetectsReleaseBeforeDispatch(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	check, release, err := manager.ReserveDeviceReboot(ctx, lease.DeviceID, lease.Generation, true)
+	reservation, err := manager.ReserveDeviceReboot(ctx, lease.DeviceID, lease.Generation, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer release()
+	defer reservation.Release()
 	if _, err = manager.Release(ctx, principal, lease.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err = check(); !errors.Is(err, ErrRebootLeaseChanged) {
+	if err = reservation.BeginCleanup(); !errors.Is(err, ErrRebootLeaseChanged) {
+		t.Fatalf("cleanup after release: %v", err)
+	}
+	if err = reservation.Check(); !errors.Is(err, ErrRebootLeaseChanged) {
 		t.Fatalf("dispatch after release: %v", err)
 	}
 }

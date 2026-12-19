@@ -46,6 +46,7 @@ type worker struct {
 	cancel         context.CancelFunc
 	stopLink       func() bool
 	done           chan struct{}
+	powerStopErr   error // Read by PauseDevice only after done is closed.
 	state          devices.RuntimeInfo
 	snapshot       *devices.RuntimeInfo
 	issues         map[string]devices.RuntimeIssue
@@ -237,6 +238,7 @@ func (w *worker) run() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := w.power.Stop(ctx); err != nil {
+			w.powerStopErr = err
 			w.manager.logger.Error("device_power_cleanup_failed", "deviceId", w.link.DeviceID, "cause", diagnostics.Cause(err))
 			if w.manager.ctx.Err() != nil {
 				w.manager.mu.Lock()
@@ -287,6 +289,7 @@ func (w *worker) maintainPower() {
 			err = errPowerCleanupPending
 		}
 		if err == nil {
+			w.powerStopErr = nil
 			w.power, err = w.manager.power.Start(w.ctx, w.link.DeviceID, capture.Settings{}, w.authorize)
 		}
 		if err == nil {
@@ -295,7 +298,8 @@ func (w *worker) maintainPower() {
 		if err != nil {
 			if w.power != nil {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				err = errors.Join(err, w.power.Stop(ctx))
+				w.powerStopErr = w.power.Stop(ctx)
+				err = errors.Join(err, w.powerStopErr)
 				cancel()
 				w.power = nil
 			}

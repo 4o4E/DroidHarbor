@@ -103,7 +103,7 @@ func (m *RebootManager) Reboot(ctx context.Context, id string, generation int64,
 	stop := context.AfterFunc(m.ctx, cancel)
 	defer func() { stop(); cancel() }()
 
-	checkLease, releaseLease, err := m.leases.ReserveDeviceReboot(ctx, id, generation, leased)
+	reservation, err := m.leases.ReserveDeviceReboot(ctx, id, generation, leased)
 	if err != nil {
 		m.workers.Done()
 		return err
@@ -118,7 +118,7 @@ func (m *RebootManager) Reboot(ctx context.Context, id string, generation int64,
 			if stateChanged {
 				m.setState(id, "")
 			}
-			releaseLease()
+			reservation.Release()
 			m.workers.Done()
 		}
 	}()
@@ -136,6 +136,12 @@ func (m *RebootManager) Reboot(ctx context.Context, id string, generation int64,
 	if err != nil {
 		return rebootError("ADB_UNAVAILABLE", "无法读取当前 ADB 链路的 Android 启动标识", err)
 	}
+	if err = authorizeAdmin(ctx); err != nil {
+		return err
+	}
+	if err = reservation.BeginCleanup(); err != nil {
+		return err
+	}
 	m.setState(id, rebooting)
 	stateChanged = true
 	resume, err = m.quiesce(ctx, id)
@@ -148,7 +154,7 @@ func (m *RebootManager) Reboot(ctx context.Context, id string, generation int64,
 			authErr = authorizeAdmin(ctx)
 		}
 		if authErr == nil {
-			authErr = checkLease()
+			authErr = reservation.Check()
 		}
 		return authErr
 	}
@@ -171,7 +177,7 @@ func (m *RebootManager) Reboot(ctx context.Context, id string, generation int64,
 			resume()
 			m.setState(id, state)
 		}
-		releaseLease()
+		reservation.Release()
 	}()
 	if err != nil {
 		return rebootError("ADB_RESULT_UNKNOWN", "未收到 ADB 重启确认，平台正在核对设备状态，请勿重复提交", err)
