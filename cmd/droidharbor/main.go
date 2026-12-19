@@ -200,6 +200,7 @@ func runServe(ctx context.Context, ready func(), options serveOptions) (runErr e
 		return errors.Join(err, db.Close(), processLock.Close())
 	}
 	runtimeCtx, stopRuntime := context.WithCancel(context.Background())
+	var stopLocalADB func() error
 	var registry *devices.Registry
 	var tunnels *connections.Manager
 	var captureManager *capture.Manager
@@ -257,10 +258,18 @@ func runServe(ctx context.Context, ready func(), options serveOptions) (runErr e
 			stateEvents.Close()
 		}
 		stopRuntime()
+		if stopLocalADB != nil {
+			failures = append(failures, stopLocalADB())
+		}
 		failures = append(failures, db.Close(), processLock.Close())
 		return errors.Join(failures...)
 	}
 
+	stage = "start_local_adb"
+	stopLocalADB, err = startPlatformADB(ctx, options, adbClient, logger)
+	if err != nil {
+		return errors.Join(err, closeRuntime())
+	}
 	registry = devices.New(runtimeCtx, db, adbClient, logger, options.adbTimeout)
 	tunnels = connections.New(runtimeCtx, db, adbClient, registry, logger)
 	stage = "initialize_capture"

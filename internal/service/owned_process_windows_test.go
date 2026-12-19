@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -24,6 +25,15 @@ func TestOwnedProcessWindowsChildHelper(t *testing.T) {
 	}
 	if _, err := io.WriteString(os.Stderr, ownedProcessStderrMarker); err != nil {
 		t.Fatal(err)
+	}
+	var processes [2]uint32
+	list := windows.NewLazySystemDLL("kernel32.dll").NewProc("GetConsoleProcessList")
+	count, _, err := list.Call(uintptr(unsafe.Pointer(&processes[0])), uintptr(len(processes)))
+	if count > 1 {
+		t.Fatal("owned child shares a console and can receive the platform shutdown signal")
+	}
+	if count == 0 && !errors.Is(err, windows.ERROR_INVALID_HANDLE) && !errors.Is(err, windows.ERROR_SUCCESS) {
+		t.Fatalf("inspect child console: %v", err)
 	}
 	gatePath := os.Getenv(ownedProcessGateEnv)
 	for {

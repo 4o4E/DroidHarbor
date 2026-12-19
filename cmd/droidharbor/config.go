@@ -20,6 +20,8 @@ import (
 	"github.com/joho/godotenv"
 )
 
+const defaultADBAddress = "127.0.0.1:5037"
+
 func runPlatform(args []string) error {
 	executable, err := os.Executable()
 	if err != nil {
@@ -81,7 +83,7 @@ func loadServeOptions(path string) (serveOptions, error) {
 	options.configPath = absolute
 	options.adminToken = values["DROIDHARBOR_ADMIN_TOKEN"]
 	options.listen = get("DROIDHARBOR_LISTEN", "0.0.0.0:8080")
-	options.adbAddress = get("DROIDHARBOR_ADB_SERVER", "127.0.0.1:5037")
+	options.adbAddress = get("DROIDHARBOR_ADB_SERVER", defaultADBAddress)
 	options.tcpDiscovery, err = devices.NewTCPDiscovery(get("DROIDHARBOR_ADB_SCAN_CIDRS", ""))
 	if err != nil {
 		return options, fmt.Errorf("DROIDHARBOR_ADB_SCAN_CIDRS: %w", err)
@@ -145,7 +147,8 @@ func initializeServeEnv(path string) ([]byte, error) {
 	data := []byte(fmt.Sprintf(`# DroidHarbor：直接双击 EXE 启动。token 为管理入口密码，请保护本文件。
 DROIDHARBOR_ADMIN_TOKEN=%s
 DROIDHARBOR_LISTEN=0.0.0.0:8080
-DROIDHARBOR_ADB_SERVER=127.0.0.1:5037
+# Windows 默认使用本机 ADB；未运行时从 PATH 启动 adb。
+DROIDHARBOR_ADB_SERVER=%s
 # 可选：以逗号分隔设备所在的 IPv4 网段，点击扫描时逐个探测 TCP 5555。
 DROIDHARBOR_ADB_SCAN_CIDRS=
 DROIDHARBOR_RTC_LISTEN=0.0.0.0:8081
@@ -160,7 +163,7 @@ DROIDHARBOR_ADB_TIMEOUT=10s
 DROIDHARBOR_TRANSFER_MAX_UPLOAD_BYTES=%d
 DROIDHARBOR_TRANSFER_MAX_ACTIVE=%d
 DROIDHARBOR_TRANSFER_MAX_COMMAND_OUTPUT=%d
-`, identity.Secret(), transfers.DefaultMaxUploadBytes, transfers.DefaultMaxActive, transfers.DefaultMaxCommandOutput))
+`, identity.Secret(), defaultADBAddress, transfers.DefaultMaxUploadBytes, transfers.DefaultMaxActive, transfers.DefaultMaxCommandOutput))
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return nil, err

@@ -58,7 +58,7 @@ func runADBService(args []string) error {
 		if *authSeedDir != "" {
 			logger.Info("adb_authorization_seed_configured", "directory", *authSeedDir)
 		}
-		return runOwnedADB(ctx, *adbPath, *listen, profile, *authSeedDir, *startupTimeout, func() {
+		return runOwnedADB(ctx, *adbPath, *listen, profile, *authSeedDir, dedicatedADBEnvironment(os.Environ()), *startupTimeout, func() {
 			logger.Info("adb_service_ready", "listen", *listen)
 			ready()
 		})
@@ -110,7 +110,7 @@ func validateADBServiceConfig(adbPath, listen, logPath, authSeedDir string) erro
 	return nil
 }
 
-func runOwnedADB(ctx context.Context, adbPath, listen, profileDir, authSeedDir string, startupTimeout time.Duration, ready func()) (runErr error) {
+func runOwnedADB(ctx context.Context, adbPath, listen, profileDir, authSeedDir string, env []string, startupTimeout time.Duration, ready func()) (runErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -134,7 +134,7 @@ func runOwnedADB(ctx context.Context, adbPath, listen, profileDir, authSeedDir s
 	endpoint := "tcp:" + port
 	process, err := service.StartOwnedProcess(adbPath,
 		[]string{"-L", endpoint, "nodaemon", "server"},
-		dedicatedADBEnvironment(os.Environ()), diagnostics)
+		env, diagnostics)
 	if err != nil {
 		return fmt.Errorf("could not start owned ADB server: %w", err)
 	}

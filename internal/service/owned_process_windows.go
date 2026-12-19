@@ -117,8 +117,10 @@ func startOwnedProcess(path string, args, environment []string, stderr io.Writer
 	startup.StartupInfo.Flags = windows.STARTF_USESTDHANDLES
 	startup.StartupInfo.StdInput, startup.StartupInfo.StdOutput, startup.StartupInfo.StdErr = inherited[0], inherited[1], inherited[2]
 	var information windows.ProcessInformation
+	// Ctrl+C on the platform console must not stop ADB before capture and
+	// tunnel cleanup. Its lifetime is owned by the job, not by that console.
 	err = windows.CreateProcess(application, &commandLine[0], nil, nil, true,
-		windows.CREATE_UNICODE_ENVIRONMENT|windows.EXTENDED_STARTUPINFO_PRESENT, &envBlock[0], nil,
+		windows.CREATE_NO_WINDOW|windows.CREATE_UNICODE_ENVIRONMENT|windows.EXTENDED_STARTUPINFO_PRESENT, &envBlock[0], nil,
 		(*windows.StartupInfo)(unsafe.Pointer(&startup)), &information)
 	runtime.KeepAlive(&jobList)
 	runtime.KeepAlive(&inherited)
