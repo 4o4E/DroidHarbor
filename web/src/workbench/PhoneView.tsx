@@ -10,6 +10,7 @@ import { errorMessage } from '@/lib/api'
 import { PHONE_TOOLBAR_WIDTH } from './compactWindowSize'
 import { downloadScreenshot } from '@/lib/screenshots'
 import { PreviewAudio } from '@/media/PreviewAudio'
+import { DeviceRebootButton } from '@/devices/DeviceRebootButton'
 
 type Props = { device: Device; mode: SessionMode; session: MediaSession; availableArea: { width: number; height: number }; stateLabel: string; onReconnect: () => void }
 
@@ -91,6 +92,7 @@ export function PhoneView({ device, mode, session, availableArea, stateLabel, on
     <div className="phone-toolbar" style={{ width: PHONE_TOOLBAR_WIDTH }} aria-label="设备快捷操作">
       <div className="phone-toolbar-actions">
       <Button size="icon-sm" variant="ghost" disabled={!canControl || actionBusy} aria-label={lastPowerCommand ? '关闭实体屏幕' : '点亮实体屏幕'} title={lastPowerCommand ? '关闭实体屏幕' : '点亮实体屏幕'} onClick={() => { const on = !lastPowerCommand; void runCommand('displayPower', { on }).then(sent => { if (sent) setLastPowerCommand(on) }) }}><Power /></Button>
+      {mode === 'control' && <DeviceRebootButton device={device} iconOnly />}
       <Button size="icon-sm" variant="ghost" disabled={!canControl || actionBusy || rotatingPhone} aria-label="手机横竖屏切换" title="物理旋转：切换手机横竖屏（由应用和系统决定是否响应）" onClick={() => void rotatePhone()}><Smartphone /></Button>
       <Button size="icon-sm" variant="ghost" disabled={!session.ready} aria-label="网页左转" title="网页左转 90°（不改变手机方向）" onClick={() => setDisplayRotation(current => (current + 270) % 360)}><RotateCcw /></Button>
       <Button size="icon-sm" variant="ghost" disabled={!session.ready} aria-label="网页右转" title="网页右转 90°（不改变手机方向）" onClick={() => setDisplayRotation(current => (current + 90) % 360)}><RotateCw /></Button>

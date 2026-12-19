@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { Cable, RefreshCw, RotateCw, Trash2, Wifi } from 'lucide-react'
+import { useEffect, useState, type FormEvent } from 'react'
+import { Cable, RefreshCw, Trash2, Wifi } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -10,7 +10,8 @@ import { Separator } from '@/components/ui/separator'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { toast } from '@/components/ui/toast'
 import { api, ApiError, errorMessage } from '@/lib/api'
-import { deviceRebootBlocked, rebootStatus, type Device, type DeviceLink, type DiscoveredDevice } from '@/lib/types'
+import { rebootStatus, type Device, type DeviceLink, type DiscoveredDevice } from '@/lib/types'
+import { DeviceRebootButton } from '@/devices/DeviceRebootButton'
 import { WirelessDiscovery } from './WirelessDiscovery'
 type DiscoveredResponse = { devices: DiscoveredDevice[] }
 type LinkKind = DeviceLink['kind']
@@ -29,10 +30,7 @@ export function DeviceAdministration({ open, onOpenChange, device, onChanged, ad
   const [busy, setBusy] = useState('')
   const [maintenanceConfirmation, setMaintenanceConfirmation] = useState<{ generation: number } | null>(null)
   const [deletion, setDeletion] = useState<{ version: string; generation: number; occupied: boolean } | null>(null)
-  const [reboot, setReboot] = useState<{ deviceId: string; leaseGeneration: number; leased: boolean } | null>(null)
-  const cancelReboot = useRef<HTMLButtonElement>(null)
   const rebootLabel = device && (rebootStatus(device) || (device.connectionState === 'offline' ? '离线' : device.connectionState === 'unauthorized' ? 'ADB 未授权' : '在线'))
-  const canReboot = !!device && device.connectionState === 'online' && !deviceRebootBlocked(device)
 
   useEffect(() => {
     if (!open || !device) return
@@ -40,7 +38,6 @@ export function DeviceAdministration({ open, onOpenChange, device, onChanged, ad
     setTagsText(device.tags.join(', '))
     setMaintenanceConfirmation(null)
     setDeletion(null)
-    setReboot(null)
   }, [open, device?.deviceId, device?.version])
 
   async function perform(action: string, request: () => Promise<void>, success: string) {
@@ -124,25 +121,6 @@ export function DeviceAdministration({ open, onOpenChange, device, onChanged, ad
     }
   }
 
-  async function rebootDevice() {
-    if (!reboot || reboot.deviceId !== device?.deviceId || !canReboot || busy) return
-    setBusy('reboot')
-    try {
-      await api(`/devices/${encodeURIComponent(reboot.deviceId)}/reboot`, {
-        method: 'POST', body: { leaseGeneration: reboot.leaseGeneration, leased: reboot.leased },
-      })
-      toast.add({ title: '重启请求已受理', description: '设备重新上线后将自动检查启动与锁屏状态。', type: 'success' })
-    } catch (error) {
-      const unknown = error instanceof ApiError && ['ADB_RESULT_UNKNOWN', 'RESULT_UNKNOWN'].includes(error.code)
-      toast.add({ title: unknown ? '重启结果未确认' : '未能重启设备', description: errorMessage(error), type: 'error', timeout: 0 })
-    } finally {
-      setReboot(null)
-      try { await onChanged() }
-      catch (error) { toast.add({ title: '无法读取设备最新状态', description: errorMessage(error), type: 'error', timeout: 0 }) }
-      finally { setBusy('') }
-    }
-  }
-
   async function removeDevice() {
     if (!device || !deletion || busy) return
     setBusy('delete')
@@ -190,7 +168,7 @@ export function DeviceAdministration({ open, onOpenChange, device, onChanged, ad
             <CardHeader><CardTitle>设备操作</CardTitle></CardHeader>
             <CardContent className="flex flex-col gap-3">
               <div className="flex items-center justify-between gap-3">
-                <Button variant="outline" disabled={!!busy || !canReboot} onClick={() => setReboot({ deviceId: device.deviceId, leaseGeneration: device.leaseGeneration, leased: device.allocationState === 'leased' })}><RotateCw data-icon="inline-start" />重启设备</Button>
+                <DeviceRebootButton key={device.deviceId} device={device} disabled={!!busy} />
                 <Badge role="status" variant="secondary">{rebootLabel}</Badge>
               </div>
               {device.rebootState === 'waiting_for_unlock' && <p className="text-sm text-muted-foreground">请在手机上解锁，平台会自动恢复预览。</p>}
@@ -210,15 +188,6 @@ export function DeviceAdministration({ open, onOpenChange, device, onChanged, ad
         <DialogFooter>
           <Button variant="outline" disabled={Boolean(busy)} onClick={() => setMaintenanceConfirmation(null)}>取消</Button>
           <Button variant="destructive" disabled={Boolean(busy)} onClick={() => { if (maintenanceConfirmation) void requestMaintenance(true, maintenanceConfirmation.generation) }}>{busy === 'maintenance' ? '正在关闭…' : '结束任务并关闭分配'}</Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-    <Dialog open={open && reboot !== null} onOpenChange={next => { if (!next && !busy) setReboot(null) }}>
-      <DialogContent showCloseButton={false} initialFocus={cancelReboot}>
-        <DialogHeader><DialogTitle>重启 {device?.displayName}？</DialogTitle><DialogDescription>这将关闭当前投屏和 ADB 连接，手机暂时离线。{reboot?.leased ? '当前 AI 租约保留，仍按原时间到期。' : ''}</DialogDescription></DialogHeader>
-        <DialogFooter>
-          <Button ref={cancelReboot} variant="outline" disabled={!!busy} onClick={() => setReboot(null)}>取消</Button>
-          <Button variant="destructive" disabled={!!busy || !canReboot} onClick={() => void rebootDevice()}>{busy === 'reboot' ? '正在发送…' : '确认重启'}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

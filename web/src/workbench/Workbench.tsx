@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { Layout } from 'react-resizable-panels'
-import { CircleDot, ExternalLink, LoaderCircle, ShieldAlert, Unplug, Wrench } from 'lucide-react'
+import { CircleDot, ExternalLink, LoaderCircle, RefreshCw, ShieldAlert, Unplug, Wrench } from 'lucide-react'
 import { toast } from '@/components/ui/toast'
 import { Button } from '@/components/ui/button'
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from '@/components/ui/resizable'
@@ -15,10 +15,20 @@ import { errorMessage } from '@/lib/api'
 import { openCompact } from './openCompact'
 import { useSystemPreferences } from '@/lib/queries'
 import { useErrorNotification } from '@/lib/notifications'
+import { deviceProblemDetails } from '@/management/DeviceProblemMarker'
 
-type Props = { device: Device; devices: readonly Device[]; onDeviceChange: (device: Device) => void; mode: SessionMode; onModeChange: (mode: SessionMode) => void }
+type Props = {
+  device: Device
+  devices: readonly Device[]
+  onDeviceChange: (device: Device) => void
+  mode: SessionMode
+  onModeChange: (mode: SessionMode) => void
+  diagnosticsReady: boolean
+  onSync: (device: Device) => void
+  syncingDeviceId: string | null
+}
 
-export function Workbench({ device, devices, onDeviceChange, mode, onModeChange }: Props) {
+export function Workbench({ device, devices, onDeviceChange, mode, onModeChange, diagnosticsReady, onSync, syncingDeviceId }: Props) {
   const [layout, setLayout] = useState<Layout>()
   const preferences = useSystemPreferences()
   useErrorNotification('无法读取小窗设置', preferences.error)
@@ -94,6 +104,9 @@ export function Workbench({ device, devices, onDeviceChange, mode, onModeChange 
             {sortedDevices.map(item => {
               const selected = item.deviceId === device.deviceId
               const size = selected ? displaySize : deviceDisplaySize(item)
+              const syncing = syncingDeviceId === item.deviceId
+              const showRefresh = syncing || (item.rebootState !== 'rebooting' && item.rebootState !== 'waiting_for_unlock' &&
+                (item.allocationState === 'reclaiming' || (diagnosticsReady && !!deviceProblemDetails(item))))
               return <div key={item.deviceId} className={`device-list-item ${item.connectionState !== 'online' ? 'device-unavailable' : ''}`} data-selected={selected}>
                 <ToggleGroupItem value={item.deviceId} aria-label={`切换到${deviceName(item)}`} className="device-select-card"><span className="sr-only">{deviceName(item)}</span></ToggleGroupItem>
                 <div className="device-list-preview">
@@ -108,7 +121,10 @@ export function Workbench({ device, devices, onDeviceChange, mode, onModeChange 
                     {item.allocationState === 'reclaiming' && <LoaderCircle aria-label="回收中"><title>回收中</title></LoaderCircle>}
                   </span></div>
                   <DeviceMetrics device={item} compact />
-                  <div className="device-video-state"><span className="device-resolution">{size ? `${size.width} × ${size.height}` : '— × —'}</span><span className="device-fps">{selected && session?.ready ? `${session.framesPerSecond.toFixed(1)} fps` : '— fps'}</span></div>
+                  <div className="flex h-6 min-w-0 items-center justify-between gap-1">
+                    <div className="device-video-state"><span className="device-resolution">{size ? `${size.width} × ${size.height}` : '— × —'}</span><span className="device-fps">{selected && session?.ready ? `${session.framesPerSecond.toFixed(1)} fps` : '— fps'}</span></div>
+                    {showRefresh && <Button variant="outline" size="icon-xs" className="pointer-events-auto relative" disabled={syncingDeviceId !== null} aria-label={`刷新${deviceName(item)}状态`} aria-busy={syncing} title={syncing ? '正在刷新设备状态' : '刷新设备状态'} onClick={() => onSync(item)}><RefreshCw className={syncing ? 'animate-spin' : undefined} /></Button>}
+                  </div>
                 </div>
                 <Button size="icon-sm" variant="ghost" className="device-window-button" disabled={!preferences.data || !deviceDisplaySize(item)} aria-label={`打开${deviceName(item)}独立小窗`} title="独立小窗" onClick={() => { if (preferences.data) openCompact(item, mode, preferences.data) }}><ExternalLink /></Button>
               </div>})}
