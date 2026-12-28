@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent as ReactClipboardEvent, type CompositionEvent, type KeyboardEvent, type MouseEvent, type PointerEvent, type WheelEvent } from 'react'
 import { useErrorNotification } from '@/lib/notifications'
 import type { ControlReply, MediaSession, SessionMode } from './types'
-import { androidMetaState } from './keyModifiers'
+import { androidMetaState, resolveKeyboardAction } from './keyModifiers'
 
 type VideoSurfaceProps = {
   session: MediaSession
@@ -34,41 +34,6 @@ function virtualPosition(point: { x: number; y: number }, invertX: boolean, inve
     x: invertX ? width - 1 - point.x : point.x,
     y: invertY ? height - 1 - point.y : point.y,
   }
-}
-
-const keyCodes: Record<string, number> = {
-  ArrowDown: 20,
-  ArrowLeft: 21,
-  ArrowRight: 22,
-  ArrowUp: 19,
-  AltLeft: 57,
-  AltRight: 58,
-  Backspace: 67,
-  ControlLeft: 113,
-  ControlRight: 114,
-  Delete: 112,
-  End: 123,
-  Enter: 66,
-  Escape: 111,
-  Home: 122,
-  Insert: 124,
-  MetaLeft: 117,
-  MetaRight: 118,
-  PageDown: 93,
-  PageUp: 92,
-  ShiftLeft: 59,
-  ShiftRight: 60,
-  Space: 62,
-  Tab: 61,
-}
-
-function androidKeyCode(code: string): number | undefined {
-  if (code in keyCodes) return keyCodes[code]
-  if (/^Key[A-Z]$/.test(code)) return 29 + code.charCodeAt(3) - 65
-  if (/^Digit[0-9]$/.test(code)) return 7 + Number(code[5])
-  if (/^Numpad[0-9]$/.test(code)) return 144 + Number(code[6])
-  if (/^F([1-9]|1[0-2])$/.test(code)) return 131 + Number(code.slice(1)) - 1
-  return undefined
 }
 
 function describeReply(reply: ControlReply): string {
@@ -356,11 +321,15 @@ export function VideoSurface({ session, mode, rotation = 0, mirrored = false, pa
       suppressedKeysRef.current.add(event.code)
       return
     }
-    const keyCode = androidKeyCode(event.code)
-    if (keyCode === undefined) return
+    const action = resolveKeyboardAction(event, keysRef.current.has(event.code))
+    if (action.kind === 'ignore') return
     event.preventDefault()
-    keysRef.current.set(event.code, keyCode)
-    send('key', { keyCode, action: 0, repeat: event.repeat ? 1 : 0, metaState: androidMetaState(event) })
+    if (action.kind === 'text') {
+      send('text', { text: action.text })
+      return
+    }
+    keysRef.current.set(event.code, action.keyCode)
+    send('key', { keyCode: action.keyCode, action: 0, repeat: event.repeat ? 1 : 0, metaState: action.metaState })
   }
 
   const onKeyUp = (event: KeyboardEvent<HTMLDivElement>) => {
