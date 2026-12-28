@@ -124,7 +124,7 @@ sequenceDiagram
 - 每任务生成独立本地 ADB 密钥，连接创建时登记其公钥。网关通过标准 ADB AUTH 验证对应私钥；不自动接受未知公钥，不弹出手机配对要求。旧任务凭证和密钥不能直接通过新任务网关的认证；该保证不扩展为可信调用机内原生 ADB Server 的客户端隔离。
 - Windows 保持官方原生 adb 调用。官方 Server 会读取默认用户密钥，缺失时可能生成；CLI 不覆盖或删除已有默认密钥，不宣称环境变量能隔离 Windows 用户配置目录。网关支持有界的标准多密钥 AUTH 协商，但只有登记任务公钥的有效签名能通过；默认密钥尝试失败不等于任务密钥无效，不降级为免认证。
 - WebSocket 传输二进制，不把 ADB 数据转 JSON/Base64；消息边界不被当作 ADB 包边界。遵守协商 maxdata、包长度、stream ID 和流控，错误关闭该连接，不把无效包转发至手机。
-- 功能协商取“网关实现、锁定 platform-tools、目标设备”交集，不原样宣称真实设备所有 features；不宣称支持未实现的 TLS 设备配对协议或 delayed-ack 等扩展。
+- 功能协商取“网关实现、原生 adb、目标设备”交集，不原样宣称真实设备所有 features；不宣称支持未实现的 TLS 设备配对协议或 delayed-ack 等扩展。
 - OPEN 建立一条专属上游服务连接，WRTE/OKAY 实施有界背压；无需重写 USB、文件系统或 shell。shell_v2 和 sync 内容保留二进制语义，取消同时关闭上下游。
 - 服务集合是协议范围，不是 shell 命令沙箱；允许 shell 就可能启动后台服务、改变应用或配置手机，平台不分析全部命令文本来伪称安全隔离。
 
@@ -145,7 +145,7 @@ sequenceDiagram
 
 CLI 提供 `version`、`capabilities`、`devices`、`claim`、`status`、`renew`、`connect`、`disconnect`、`release`、`env` 和 `app`，输出稳定 JSON 和退出码。管理命令为短进程；`connect` 是本任务的前台长进程，不是全局 daemon。原生 ADB 在线、平台连接 active 且任务目录解锁后才发一条就绪 JSON；Skill 可用 harness 通用后台进程能力消费该信号，不要求专用插件或结束钩子。用户给出标签时从第一次 claim 就携带全部标签。
 
-任务工作目录保存本任务秘密、ADB 密钥、实例端口、leaseId 及资源归属，使用 OS 权限保护，不提交到 Git。原生 adb 命令显式指定独立 Server 和租约虚拟设备，不修改全局环境或 kill 默认 ADB。启动任务 ADB 时禁用无关设备自动发现/自动连接，确保不争用调用机 USB；锁定版本并验证实际支持的参数，不编造可用命令行开关。
+任务工作目录保存本任务秘密、ADB 密钥、实例端口、leaseId 及资源归属，使用 OS 权限保护，不提交到 Git。原生 adb 命令显式指定独立 Server 和租约虚拟设备，不修改全局环境或 kill 默认 ADB。启动任务 ADB 时禁用无关设备自动发现/自动连接，确保不争用调用机 USB；不锁死调用机 `platform-tools` 版本，启动前探测实际是否支持 `--one-device`，启动后在操作系统层核验回环监听端口归属本任务 ADB 进程，不依赖高版本 `adb server-status`。
 
 Linux 的任务 HOME 与默认密钥位置保持一致，使用任务目录下的 `.android/adbkey`；Windows 通过 `ADB_VENDOR_KEYS` 加载任务密钥，同时接受官方 SDK 的默认用户密钥行为。两者都不修改系统全局环境、不操作默认 Server；任务密钥与平台任务凭证由 CLI 管理，不要求用户手工维护。原生握手不能代替 WebSocket 任务凭证和租约检查。
 

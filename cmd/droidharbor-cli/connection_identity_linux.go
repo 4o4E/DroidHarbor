@@ -3,9 +3,11 @@
 package main
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -86,4 +88,103 @@ func createPrivateDirectory(path string) error {
 		return err
 	}
 	return secureTaskDirectory(path)
+}
+
+// Verify via /proc that the loopback TCP listener inode belongs to the task's
+// own adb server process, independent of adb server-status availability.
+func loopbackTCPListenerOwnedByPID(port, pid int) (bool, error) {
+	if port <= 0 || port > 65535 || pid <= 0 {
+		return false, nil
+	}
+	exact4, wildcard4, err := readProcNetTCPListeners("/proc/net/tcp", port, false)
+	if err != nil {
+		return false, err
+	}
+	exact, wildcard := exact4, wildcard4
+	if len(exact) == 0 && len(wildcard) == 0 {
+		exact6, wildcard6, err6 := readProcNetTCPListeners("/proc/net/tcp6", port, true)
+		if err6 != nil && !errors.Is(err6, os.ErrNotExist) {
+			return false, err6
+		}
+		exact, wildcard = exact6, wildcard6
+	}
+	if len(exact) == 0 && len(wildcard) == 0 {
+		return false, nil
+	}
+	inodes, err := readPIDSocketInodes(pid)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+			return false, nil
+		}
+		return false, err
+	}
+	targets := exact
+	if len(targets) == 0 {
+		targets = wildcard
+	}
+	for _, inode := range targets {
+		if _, ok := inodes[inode]; !ok {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func readProcNetTCPListeners(path string, port int, ipv6 bool) (exactInodes, wildcardInodes []string, err error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	portHex := fmt.Sprintf("%04X", port)
+	loopbackV4 := fmt.Sprintf("%08X", binary.NativeEndian.Uint32([]byte{127, 0, 0, 1}))
+	loopbackHex := loopbackV4
+	wildcardHex := "00000000"
+	if ipv6 {
+		v4MappedPrefix := fmt.Sprintf("%08X", binary.NativeEndian.Uint32([]byte{0, 0, 0xff, 0xff}))
+		loopbackHex = "0000000000000000" + v4MappedPrefix + loopbackV4
+		wildcardHex = "00000000000000000000000000000000"
+	}
+	lines := strings.Split(string(data), "\n")
+	for _, line := range lines[1:] {
+		fields := strings.Fields(line)
+		if len(fields) < 10 || fields[3] != "0A" {
+			continue
+		}
+		addrHex, pHex, ok := strings.Cut(fields[1], ":")
+		if !ok || !strings.EqualFold(pHex, portHex) {
+			continue
+		}
+		inode := fields[9]
+		if inode == "" || inode == "0" {
+			continue
+		}
+		if strings.EqualFold(addrHex, loopbackHex) {
+			exactInodes = append(exactInodes, inode)
+		} else if strings.EqualFold(addrHex, wildcardHex) {
+			wildcardInodes = append(wildcardInodes, inode)
+		}
+	}
+	return exactInodes, wildcardInodes, nil
+}
+
+func readPIDSocketInodes(pid int) (map[string]struct{}, error) {
+	fdDir := fmt.Sprintf("/proc/%d/fd", pid)
+	entries, err := os.ReadDir(fdDir)
+	if err != nil {
+		return nil, err
+	}
+	inodes := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		target, linkErr := os.Readlink(filepath.Join(fdDir, entry.Name()))
+		if linkErr != nil {
+			if errors.Is(linkErr, os.ErrNotExist) {
+				continue
+			}
+			return nil, linkErr
+		}
+		if strings.HasPrefix(target, "socket:[") && strings.HasSuffix(target, "]") {
+			inodes[target[len("socket:["):len(target)-1]] = struct{}{}
+		}
+	}
+	return inodes, nil
 }

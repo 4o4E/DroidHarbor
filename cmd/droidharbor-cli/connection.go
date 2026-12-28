@@ -59,7 +59,8 @@ func runConnect(args []string) (failure *commandFailure) {
 	if failure = requireRemoteADB(api, task); failure != nil {
 		return failure
 	}
-	if failure = validateNativeADBVersion(adbBinary); failure != nil {
+	adbCapabilities, failure := probeNativeADBCapabilities(adbBinary)
+	if failure != nil {
 		return failure
 	}
 
@@ -210,7 +211,7 @@ func runConnect(args []string) (failure *commandFailure) {
 	rootContext, cancelRoot := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	resources.cancelRoot = cancelRoot
 
-	adbArgs := []string{"-L", fmt.Sprintf("tcp:%d", serverPort), "--one-device", state.OneDeviceSerial, "nodaemon", "server"}
+	adbArgs := buildADBServerArgs(serverPort, state.OneDeviceSerial, adbCapabilities.oneDevice)
 	server, err := startOwnedADBServer(adbBinary, adbArgs, adbEnv)
 	if err != nil {
 		return &commandFailure{Code: "ADB_SERVER_START_FAILED", Message: err.Error(), exitCode: 5}
@@ -219,7 +220,7 @@ func runConnect(args []string) (failure *commandFailure) {
 	control.setADBServer(server)
 	state.ADBServerPID = int(server.pid)
 	state.ADBServerBirth = server.born
-	if failure = waitForNativeADBServer(server, adbBinary, adbEnv, serverPort, state.ADBHome); failure != nil {
+	if failure = waitForNativeADBServer(server, serverPort); failure != nil {
 		return failure
 	}
 	if failure = saveConnectionState(directory, state); failure != nil {
@@ -694,35 +695,47 @@ func requireRemoteADB(api *apiClient, task *taskState) *commandFailure {
 	return nil
 }
 
-func validateNativeADBVersion(binary string) *commandFailure {
-	return validateNativeADBVersionWithEnvironment(binary, os.Environ())
+type nativeADBCapabilities struct {
+	oneDevice bool
 }
 
-func validateNativeADBVersionWithEnvironment(binary string, environment []string) *commandFailure {
+func probeNativeADBCapabilities(binary string) (nativeADBCapabilities, *commandFailure) {
+	return probeNativeADBCapabilitiesWithEnvironment(binary, os.Environ())
+}
+
+// Probe the configured adb binary for executability and optional isolation flags
+// without pinning platform-tools or smart-socket protocol versions.
+func probeNativeADBCapabilitiesWithEnvironment(binary string, environment []string) (nativeADBCapabilities, *commandFailure) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	command := exec.CommandContext(ctx, binary, "version")
-	command.Env = environment
-	output, err := command.CombinedOutput()
-	if err != nil {
-		return &commandFailure{Code: "ADB_BINARY_ERROR", Message: fmt.Sprintf("无法读取 adb 实际版本：%v: %s", err, strings.TrimSpace(string(output))), exitCode: 5}
+	versionCmd := exec.CommandContext(ctx, binary, "version")
+	versionCmd.Env = environment
+	if output, err := versionCmd.CombinedOutput(); err != nil {
+		return nativeADBCapabilities{}, &commandFailure{Code: "ADB_BINARY_ERROR", Message: fmt.Sprintf("无法执行 adb version：%v: %s", err, strings.TrimSpace(string(output))), exitCode: 5}
 	}
-	text := string(output)
-	if !strings.Contains(text, "Android Debug Bridge version 1.0.41") || !hasLockedPlatformToolsVersion(text) {
-		return &commandFailure{Code: "ADB_VERSION_INCOMPATIBLE", Message: "--adb-bin 必须报告锁定的 Android Debug Bridge 1.0.41 / platform-tools 37.0.1；不会下载或升级", exitCode: 5}
-	}
-	return nil
-}
 
-func hasLockedPlatformToolsVersion(versionOutput string) bool {
-	for _, line := range strings.Split(versionOutput, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "Version ") {
-			version := strings.TrimPrefix(line, "Version ")
-			return version == "37.0.1" || strings.HasPrefix(version, "37.0.1-") || strings.HasPrefix(version, "37.0.1 ")
+	helpCtx, cancelHelp := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancelHelp()
+	helpCmd := exec.CommandContext(helpCtx, binary, "--help")
+	helpCmd.Env = environment
+	helpOutput, helpErr := helpCmd.CombinedOutput()
+	if helpErr != nil {
+		var exitErr *exec.ExitError
+		if helpCtx.Err() != nil || !errors.As(helpErr, &exitErr) {
+			return nativeADBCapabilities{}, &commandFailure{Code: "ADB_BINARY_ERROR", Message: fmt.Sprintf("无法查询 adb 参数支持：%v: %s", helpErr, strings.TrimSpace(string(helpOutput))), exitCode: 5}
 		}
 	}
-	return false
+	return nativeADBCapabilities{
+		oneDevice: strings.Contains(string(helpOutput), "--one-device"),
+	}, nil
+}
+
+func buildADBServerArgs(serverPort int, oneDeviceSerial string, supportsOneDevice bool) []string {
+	args := []string{"-L", fmt.Sprintf("tcp:%d", serverPort)}
+	if supportsOneDevice && oneDeviceSerial != "" {
+		args = append(args, "--one-device", oneDeviceSerial)
+	}
+	return append(args, "nodaemon", "server")
 }
 
 func createConnectionAttempt(directory string, task *taskState, adbBinary string) (state *connectionState, failure *commandFailure) {
@@ -880,7 +893,7 @@ func reserveLoopbackPort() (int, error) {
 	return listener.Addr().(*net.TCPAddr).Port, nil
 }
 
-func waitForNativeADBServer(server *ownedADBServer, binary string, environment []string, port int, home string) *commandFailure {
+func waitForNativeADBServer(server *ownedADBServer, port int) *commandFailure {
 	deadline := time.Now().Add(15 * time.Second)
 	var lastErr error
 	for time.Now().Before(deadline) {
@@ -891,15 +904,19 @@ func waitForNativeADBServer(server *ownedADBServer, binary string, environment [
 		}
 		version, err := probeADBServerVersion(port)
 		if err == nil {
-			if version != "41" {
-				return &commandFailure{Code: "ADB_VERSION_INCOMPATIBLE", Message: fmt.Sprintf("本地 adb Server 协议版本为 %s，锁定版本要求 41", version), exitCode: 5}
+			if version == 0 {
+				return &commandFailure{Code: "ADB_SERVER_IDENTITY_ERROR", Message: "本地 adb Server 返回了无效协议版本", exitCode: 5}
 			}
-			output, statusErr := runNativeADBWithTimeout(binary, environment, port, []string{"server-status"}, 3*time.Second)
-			if statusErr != nil {
-				return &commandFailure{Code: "ADB_SERVER_IDENTITY_ERROR", Message: statusErr.Error(), exitCode: 5}
+			owns, ownerErr := loopbackTCPListenerOwnedByPID(port, int(server.pid))
+			if ownerErr != nil {
+				return &commandFailure{Code: "ADB_SERVER_IDENTITY_ERROR", Message: fmt.Sprintf("无法核验本地 adb Server 监听端口归属：%v", ownerErr), exitCode: 5}
 			}
-			if !serverLogMatches(output, filepath.Join(home, "adb.log")) {
-				return &commandFailure{Code: "ADB_SERVER_IDENTITY_ERROR", Message: "监听端口不属于本任务配置的 ADB Server，拒绝建连", exitCode: 5}
+			live, identityErr := processIdentityMatches(int(server.pid), server.born)
+			if identityErr != nil {
+				return &commandFailure{Code: "ADB_SERVER_IDENTITY_ERROR", Message: fmt.Sprintf("无法核验本地 adb Server 进程身份：%v", identityErr), exitCode: 5}
+			}
+			if !owns || !live {
+				return &commandFailure{Code: "ADB_SERVER_IDENTITY_ERROR", Message: "监听端口不属于本任务启动的 ADB Server，拒绝建连", exitCode: 5}
 			}
 			return nil
 		}
@@ -909,51 +926,45 @@ func waitForNativeADBServer(server *ownedADBServer, binary string, environment [
 	return &commandFailure{Code: "ADB_SERVER_START_FAILED", Message: fmt.Sprintf("等待任务专用 adb Server 超时：%v", lastErr), exitCode: 5}
 }
 
-func probeADBServerVersion(port int) (string, error) {
+func probeADBServerVersion(port int) (uint64, error) {
 	connection, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 500*time.Millisecond)
 	if err != nil {
-		return "", err
+		return 0, err
 	}
 	defer connection.Close()
 	if err := connection.SetDeadline(time.Now().Add(time.Second)); err != nil {
-		return "", err
+		return 0, err
 	}
 	if _, err = connection.Write([]byte("000chost:version")); err != nil {
-		return "", err
+		return 0, err
 	}
 	var status [4]byte
 	if _, err = io.ReadFull(connection, status[:]); err != nil {
-		return "", err
+		return 0, err
 	}
 	if string(status[:]) != "OKAY" && string(status[:]) != "FAIL" {
-		return "", fmt.Errorf("本地 adb Server 返回无效的 smart-socket 状态 %q", status)
+		return 0, fmt.Errorf("本地 adb Server 返回无效的 smart-socket 状态 %q", status)
 	}
 	var header [4]byte
 	if _, err = io.ReadFull(connection, header[:]); err != nil {
-		return "", err
+		return 0, err
 	}
 	length, err := strconv.ParseUint(string(header[:]), 16, 16)
 	if err != nil || length == 0 || length > 128 {
-		return "", errors.New("本地 adb Server 返回无效的 smart-socket 长度")
+		return 0, errors.New("本地 adb Server 返回无效的 smart-socket 长度")
 	}
 	response := make([]byte, int(length))
 	if _, err = io.ReadFull(connection, response); err != nil {
-		return "", err
+		return 0, err
 	}
 	if string(status[:]) == "FAIL" {
-		return "", fmt.Errorf("本地 adb Server 拒绝 host:version：%s", response)
+		return 0, fmt.Errorf("本地 adb Server 拒绝 host:version：%s", response)
 	}
 	version, err := strconv.ParseUint(string(response), 16, 32)
 	if err != nil {
-		return "", fmt.Errorf("本地 adb Server 返回无效协议版本 %q", response)
+		return 0, fmt.Errorf("本地 adb Server 返回无效协议版本 %q", response)
 	}
-	return strconv.FormatUint(version, 10), nil
-}
-
-func runNativeADBWithTimeout(binary string, environment []string, serverPort int, args []string, timeout time.Duration) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	return runNativeADB(ctx, binary, environment, serverPort, args)
+	return version, nil
 }
 
 func confirmExitedConnectionOwner(state *connectionState) *commandFailure {
@@ -988,26 +999,6 @@ func waitForConnectionExit(state *connectionState, timeout time.Duration) *comma
 		case <-ticker.C:
 		}
 	}
-}
-
-// The native status carries the configured, task-unique log path. This detects
-// accidental port collisions without sending connect to an unrelated Server.
-func serverLogMatches(output []byte, expected string) bool {
-	for _, line := range strings.Split(string(output), "\n") {
-		value, found := strings.CutPrefix(strings.TrimSpace(line), "log_absolute_path:")
-		if !found {
-			continue
-		}
-		actual, err := strconv.Unquote(strings.TrimSpace(value))
-		if err != nil {
-			return false
-		}
-		if runtime.GOOS == "windows" {
-			return strings.EqualFold(filepath.Clean(actual), filepath.Clean(expected))
-		}
-		return filepath.Clean(actual) == filepath.Clean(expected)
-	}
-	return false
 }
 
 func appendFailure(failure *commandFailure, code, context string, extra error, exitCode int) *commandFailure {

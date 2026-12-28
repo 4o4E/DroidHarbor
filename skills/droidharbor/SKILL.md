@@ -14,7 +14,7 @@ description: 使用 DroidHarbor 认领真机 Android 设备，通过任务级原
 - Windows amd64：`<skill-directory>\scripts\windows-amd64\droidharbor-cli.exe`
 - Linux amd64：`<skill-directory>/scripts/linux-amd64/droidharbor-cli`（解压后首次执行 `chmod u+x`）
 
-下文 `<cli>` 表示该绝对路径（PowerShell 调用带引号路径时前面加 `&`）。任务连接需配合锁定的原生 ADB（Android Debug Bridge 1.0.41 / platform-tools 37.0.1）。
+下文 `<cli>` 表示该绝对路径（PowerShell 调用带引号路径时前面加 `&`）。任务连接使用调用机已安装的原生 `adb`（通过 `--adb-bin` 传入绝对路径），不限定特定 `platform-tools` 版本，按实际能力协商。
 
 ## 2. 调用方配置
 

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -72,5 +73,44 @@ func TestPrivateWindowsACLWithOwnerWithoutWriteOwner(t *testing.T) {
 				t.Fatal("private task state must grant full control exclusively to the current user")
 			}
 		})
+	}
+}
+
+func TestLoopbackTCPListenerOwnedByPID(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+
+	owned, err := loopbackTCPListenerOwnedByPID(port, os.Getpid())
+	if err != nil {
+		listener.Close()
+		t.Fatalf("loopbackTCPListenerOwnedByPID failed: %v", err)
+	}
+	if !owned {
+		listener.Close()
+		t.Fatalf("expected current PID %d to own listener on port %d", os.Getpid(), port)
+	}
+
+	otherOwned, err := loopbackTCPListenerOwnedByPID(port, os.Getpid()+1)
+	if err != nil {
+		listener.Close()
+		t.Fatalf("loopbackTCPListenerOwnedByPID for other PID failed: %v", err)
+	}
+	if otherOwned {
+		listener.Close()
+		t.Fatalf("expected different PID not to own listener on port %d", port)
+	}
+
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	afterClose, err := loopbackTCPListenerOwnedByPID(port, os.Getpid())
+	if err != nil {
+		t.Fatalf("loopbackTCPListenerOwnedByPID after close failed: %v", err)
+	}
+	if afterClose {
+		t.Fatalf("expected closed port %d not to report as owned", port)
 	}
 }

@@ -81,7 +81,7 @@ func parseConnectionFlags(command string, args []string, connect bool) (connecti
 	flags := newCommandFlagSet(command)
 	flags.StringVar(&options.taskDir, "task-dir", "", "受保护的任务目录")
 	if connect {
-		flags.StringVar(&options.adbBin, "adb-bin", "", "平台工具锁定版本的原生 adb 绝对路径")
+		flags.StringVar(&options.adbBin, "adb-bin", "", "原生 adb 可执行文件的绝对路径")
 	}
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || options.taskDir == "" || (connect && options.adbBin == "") {
 		usage := "用法：droidharbor-cli " + command + " --task-dir <目录>"
