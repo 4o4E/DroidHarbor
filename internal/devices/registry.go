@@ -85,6 +85,13 @@ type Registry struct {
 	mutations            sync.Mutex
 	displayMu            sync.Mutex
 	displayReads         map[string]chan struct{}
+	autoRefreshWake      chan struct{}
+	autoRefreshReboot    time.Duration
+	autoRefreshInitial   time.Duration
+	autoRefreshMax       time.Duration
+	refreshMu            sync.Mutex
+	activeRefreshes      map[string]*refreshSlot
+	resetBackoff         map[string]bool
 	mu                   sync.RWMutex
 	bootID               string
 	version              uint64
@@ -103,7 +110,10 @@ type Registry struct {
 func New(ctx context.Context, db *sql.DB, client *adb.Client, logger *slog.Logger, timeout time.Duration) *Registry {
 	lifetime, cancel := context.WithCancel(ctx)
 	return &Registry{db: db, client: client, logger: logger, timeout: timeout, ctx: lifetime, cancel: cancel,
-		updates: make(chan inventoryUpdate, 1), discovered: make(map[string]adb.Device), ambiguous: make(map[string]bool),
+		updates: make(chan inventoryUpdate, 1), autoRefreshWake: make(chan struct{}, 1),
+		autoRefreshReboot: defaultAutoRefreshReboot, autoRefreshInitial: defaultAutoRefreshInitial, autoRefreshMax: defaultAutoRefreshMax,
+		activeRefreshes: make(map[string]*refreshSlot), resetBackoff: make(map[string]bool),
+		discovered: make(map[string]adb.Device), ambiguous: make(map[string]bool),
 		live: make(map[string]*liveLink), issues: make(map[string]string), configVersions: make(map[string]uint64), linkStates: make(map[string]string)}
 }
 
@@ -127,9 +137,10 @@ func (r *Registry) Start(manager *leases.Manager) {
 	r.manager = manager
 	r.bootID = manager.BootID()
 	r.mu.Unlock()
-	r.wg.Add(2)
+	r.wg.Add(3)
 	go r.watch()
 	go r.verifyInventory()
+	go r.autoRefreshLoop()
 }
 
 func (r *Registry) Close() error {
@@ -316,6 +327,7 @@ func (r *Registry) enqueueLocked() {
 	if r.runtimeNotify != nil {
 		r.runtimeNotify()
 	}
+	r.wakeAutoRefreshSignal()
 	update := inventoryUpdate{version: r.version, epoch: r.epoch}
 	select {
 	case r.updates <- update:
@@ -334,6 +346,7 @@ func (r *Registry) notifyLocked(deviceID string) {
 	if r.runtimeNotify != nil {
 		r.runtimeNotify()
 	}
+	r.wakeAutoRefreshSignal()
 	if r.events == nil {
 		return
 	}

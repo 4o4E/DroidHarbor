@@ -44,6 +44,7 @@ func (r *Registry) BindRuntime(view func(string) *RuntimeInfo, notify func()) {
 func (r *Registry) BindRebootView(view func(string) string) { r.rebootView = view }
 
 func (r *Registry) PublishRuntime(deviceID string) {
+	r.onRuntimePublished(deviceID)
 	r.mu.RLock()
 	bus := r.events
 	r.mu.RUnlock()

@@ -69,5 +69,6 @@ func (r *Registry) Remove(ctx context.Context, actorID, deviceID string, request
 		r.enqueueLocked()
 	}
 	r.mu.Unlock()
+	r.cancelAutoRefresh(deviceID)
 	return nil
 }
