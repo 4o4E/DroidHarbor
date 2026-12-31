@@ -5,7 +5,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 func TestReadPreambleAndDummy(t *testing.T) {
@@ -115,6 +117,20 @@ func TestAppendControlGoldenVectorsAndLimits(t *testing.T) {
 	}
 	if _, err := AppendControl(nil, ControlMessage{Type: ControlInjectScrollEvent, VScroll: float32(math.Inf(-1)), Position: Position{Width: 1, Height: 1}}); err == nil {
 		t.Fatal("accepted infinite scroll")
+	}
+}
+
+func TestReadDeviceClipboardAcrossFragmentedReads(t *testing.T) {
+	text := "第一行\r\n第二行 👩‍💻\n" + strings.Repeat("长", 80_000)
+	wire := binary.BigEndian.AppendUint32([]byte{0}, uint32(len(text)))
+	wire = append(wire, text...)
+	wire = append(wire, 1, 0, 0, 0, 0, 0, 0, 0, 7)
+	r := iotest.OneByteReader(bytes.NewReader(wire))
+	if msg, err := ReadDeviceMessage(r, make([]byte, 16)); err != nil || msg.Type != DeviceClipboard || msg.Text != text {
+		t.Fatalf("clipboard = type %d, %d bytes, %v; want %d bytes", msg.Type, len(msg.Text), err, len(text))
+	}
+	if msg, err := ReadDeviceMessage(r, nil); err != nil || msg.Type != DeviceClipboardAck || msg.Sequence != 7 {
+		t.Fatalf("message after clipboard = %+v, %v", msg, err)
 	}
 }
 

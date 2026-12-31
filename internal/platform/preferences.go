@@ -12,10 +12,11 @@ import (
 )
 
 type systemPreferences struct {
-	AudioDefault string    `json:"audioDefault"`
-	WindowScales []float64 `json:"windowScales"`
-	AudioGainMax float64   `json:"audioGainMax"`
-	Revision     int64     `json:"revision"`
+	AudioDefault  string    `json:"audioDefault"`
+	WindowScales  []float64 `json:"windowScales"`
+	AudioGainMax  float64   `json:"audioGainMax"`
+	ClipboardSync *bool     `json:"clipboardSync"`
+	Revision      int64     `json:"revision"`
 }
 
 func (s *Server) systemPreferences(w http.ResponseWriter, r *http.Request) {
@@ -26,7 +27,7 @@ func (s *Server) systemPreferences(w http.ResponseWriter, r *http.Request) {
 	var current systemPreferences
 	var encoded string
 	if r.Method == http.MethodGet {
-		if err := s.DB.QueryRowContext(r.Context(), `SELECT audio_default,window_scales,audio_gain_max,revision FROM system_preferences WHERE id=1`).Scan(&current.AudioDefault, &encoded, &current.AudioGainMax, &current.Revision); err != nil {
+		if err := s.DB.QueryRowContext(r.Context(), `SELECT audio_default,window_scales,audio_gain_max,clipboard_sync,revision FROM system_preferences WHERE id=1`).Scan(&current.AudioDefault, &encoded, &current.AudioGainMax, &current.ClipboardSync, &current.Revision); err != nil {
 			s.domainError(w, r, err)
 			return
 		}
@@ -47,6 +48,10 @@ func (s *Server) systemPreferences(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.AudioGainMax < 1 || math.IsNaN(body.AudioGainMax) || math.IsInf(body.AudioGainMax, 0) {
 		s.fail(w, r, 422, "INVALID_PREFERENCES", "音频增强上限必须是至少 1.0 的有限数")
+		return
+	}
+	if body.ClipboardSync == nil {
+		s.fail(w, r, 422, "INVALID_PREFERENCES", "请明确是否自动同步手机剪贴板")
 		return
 	}
 	seen := make(map[float64]bool, len(body.WindowScales))
@@ -76,7 +81,7 @@ func (s *Server) systemPreferences(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, 409, "PREFERENCES_CONFLICT", "系统设置已变化，请重新读取后保存")
 		return
 	}
-	if _, err = tx.ExecContext(r.Context(), `UPDATE system_preferences SET audio_default=?,window_scales=?,audio_gain_max=?,revision=revision+1 WHERE id=1`, body.AudioDefault, string(data), body.AudioGainMax); err != nil {
+	if _, err = tx.ExecContext(r.Context(), `UPDATE system_preferences SET audio_default=?,window_scales=?,audio_gain_max=?,clipboard_sync=?,revision=revision+1 WHERE id=1`, body.AudioDefault, string(data), body.AudioGainMax, *body.ClipboardSync); err != nil {
 		s.domainError(w, r, err)
 		return
 	}

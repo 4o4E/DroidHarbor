@@ -36,11 +36,12 @@ func TestAudioGainMigrationPreservesPreferencesAndDevices(t *testing.T) {
 	var audio, scales, name string
 	var revision int
 	var maxGain float64
-	if err = db.QueryRow("SELECT audio_default,window_scales,revision,audio_gain_max FROM system_preferences WHERE id=1").Scan(&audio, &scales, &revision, &maxGain); err != nil {
+	var clipboardSync bool
+	if err = db.QueryRow("SELECT audio_default,window_scales,revision,audio_gain_max,clipboard_sync FROM system_preferences WHERE id=1").Scan(&audio, &scales, &revision, &maxGain, &clipboardSync); err != nil {
 		t.Fatal(err)
 	}
-	if audio != "device" || scales != "[0.75,2]" || revision != 7 || maxGain != 3 {
-		t.Fatalf("preferences changed: %q %q %d %v", audio, scales, revision, maxGain)
+	if audio != "device" || scales != "[0.75,2]" || revision != 7 || maxGain != 3 || clipboardSync {
+		t.Fatalf("preferences changed: %q %q %d %v %t", audio, scales, revision, maxGain, clipboardSync)
 	}
 	if err = db.QueryRow("SELECT display_name FROM devices WHERE id='phone'").Scan(&name); err != nil || name != "保留设备" {
 		t.Fatalf("device changed: %q %v", name, err)
