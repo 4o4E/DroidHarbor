@@ -257,6 +257,8 @@ type hub struct {
 	clipboardWrites                   map[uint64]*clipboardRequest
 	clipboardEchoes                   [64]clipboardEcho
 	nextClipboardSequence             uint64
+	phoneCopySource                   string
+	phoneCopySequence                 uint64
 }
 
 type clipboardRequest struct {

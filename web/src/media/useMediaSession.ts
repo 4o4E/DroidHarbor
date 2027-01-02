@@ -1,3 +1,4 @@
+import type { ClipboardCopy } from '@/lib/clipboardSync'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, ApiError, errorMessage } from '@/lib/api'
 import type { SessionMode } from '@/lib/types'
@@ -89,7 +90,7 @@ function rtpIsAtOrAfter(timestamp: number, boundary: number): boolean {
   return ((timestamp - boundary) >>> 0) < 0x8000_0000
 }
 
-export function useMediaSession(deviceId: string, mode: SessionMode, enabled: boolean, onClipboard?: (text: string) => void, presence?: { active: boolean; after?: Promise<void> }): MediaSession {
+export function useMediaSession(deviceId: string, mode: SessionMode, enabled: boolean, onClipboard?: (copy: ClipboardCopy) => void, presence?: { active: boolean; after?: Promise<void> }): MediaSession {
   const foreground = presence?.active ?? true
   const activationBarrier = presence?.after
   const clipboardCallback = useRef(onClipboard)
@@ -482,11 +483,11 @@ export function useMediaSession(deviceId: string, mode: SessionMode, enabled: bo
       }
       if (reply.type === 'clipboard.changed') {
         if (!runtime.foreground || !runtime.present || mode !== 'control' || reply.captureEpoch !== runtime.epoch) return
-        if (reply.status !== 'received' || !isRecord(reply.payload) || typeof reply.payload.text !== 'string') {
+        if (reply.status !== 'received' || !isRecord(reply.payload) || typeof reply.payload.text !== 'string' || typeof reply.payload.copySource !== 'string' || !reply.payload.copySource || !Number.isSafeInteger(reply.payload.copySequence) || Number(reply.payload.copySequence) < 1) {
           void teardown('failed', '收到无效的剪贴板消息')
           return
         }
-        clipboardCallback.current?.(reply.payload.text)
+        clipboardCallback.current?.({ text: reply.payload.text, copySource: reply.payload.copySource, copySequence: Number(reply.payload.copySequence) })
         return
       }
       if (typeof reply.sequence !== 'number' || !Number.isSafeInteger(reply.sequence)) return

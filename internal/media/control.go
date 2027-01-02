@@ -12,6 +12,7 @@ import (
 
 	"droidharbor/internal/capture"
 	"droidharbor/internal/diagnostics"
+	"droidharbor/internal/identity"
 	"droidharbor/internal/rtc"
 	"droidharbor/internal/scrcpy"
 )
@@ -1102,6 +1103,17 @@ func (h *hub) deviceMessage(source *capture.Stream, message scrcpy.DeviceMessage
 		return
 	}
 	epoch := h.epoch
+	var copySource string
+	var copySequence uint64
+	// All viewers need the same ordered copy identity so completion broadcasts
+	// can arrive before RTC delivery without suppressing another device copy.
+	if phoneCopy {
+		if h.phoneCopySource == "" {
+			h.phoneCopySource = identity.Secret()
+		}
+		h.phoneCopySequence++
+		copySource, copySequence = h.phoneCopySource, h.phoneCopySequence
+	}
 	var listeners []*session
 	if phoneCopy {
 		for _, member := range h.members {
@@ -1137,7 +1149,7 @@ func (h *hub) deviceMessage(source *capture.Stream, message scrcpy.DeviceMessage
 			member.beginEnd(err)
 			continue
 		}
-		if !member.enqueueOutput(mustJSON(controlReply{SessionID: member.id, CaptureEpoch: epoch, Type: "clipboard.changed", Status: "received", Payload: map[string]string{"text": message.Text}})) {
+		if !member.enqueueOutput(mustJSON(controlReply{SessionID: member.id, CaptureEpoch: epoch, Type: "clipboard.changed", Status: "received", Payload: map[string]any{"text": message.Text, "copySource": copySource, "copySequence": copySequence}})) {
 			member.beginEnd(problem(503, "CONTROL_BACKPRESSURE", "控制响应队列已达到上限"))
 		}
 	}

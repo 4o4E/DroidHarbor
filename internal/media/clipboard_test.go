@@ -44,12 +44,17 @@ func TestPhoneCopyReachesOnlyAuthorizedForegroundControlSessions(t *testing.T) {
 	// JSON escaping expands control characters sixfold at the largest device text.
 	text := "多行\n文本" + strings.Repeat("\x01", 1<<18-5-len("多行\n文本"))
 	h.deviceMessage(source, scrcpy.DeviceMessage{Type: scrcpy.DeviceClipboard, Text: text})
+	var sourceID string
 	for _, s := range allowed {
 		var event struct {
-			SessionID    string            `json:"sessionId"`
-			CaptureEpoch uint64            `json:"captureEpoch"`
-			Type         string            `json:"type"`
-			Payload      map[string]string `json:"payload"`
+			SessionID    string `json:"sessionId"`
+			CaptureEpoch uint64 `json:"captureEpoch"`
+			Type         string `json:"type"`
+			Payload      struct {
+				Text         string `json:"text"`
+				CopySource   string `json:"copySource"`
+				CopySequence uint64 `json:"copySequence"`
+			} `json:"payload"`
 		}
 		select {
 		case data := <-s.output:
@@ -59,8 +64,27 @@ func TestPhoneCopyReachesOnlyAuthorizedForegroundControlSessions(t *testing.T) {
 		default:
 			t.Fatalf("%s did not receive the phone copy", s.id)
 		}
-		if event.SessionID != s.id || event.CaptureEpoch != 4 || event.Type != "clipboard.changed" || event.Payload["text"] != text {
-			t.Fatalf("%s received %s epoch=%d session=%s with %d bytes", s.id, event.Type, event.CaptureEpoch, event.SessionID, len(event.Payload["text"]))
+		if event.Payload.CopySource == "" || event.Payload.CopySequence != 1 || (sourceID != "" && sourceID != event.Payload.CopySource) {
+			t.Fatal("copy identity differs between sessions")
+		}
+		sourceID = event.Payload.CopySource
+		if event.SessionID != s.id || event.CaptureEpoch != 4 || event.Type != "clipboard.changed" || event.Payload.Text != text {
+			t.Fatalf("%s received %s epoch=%d session=%s with %d bytes", s.id, event.Type, event.CaptureEpoch, event.SessionID, len(event.Payload.Text))
+		}
+	}
+	h.deviceMessage(source, scrcpy.DeviceMessage{Type: scrcpy.DeviceClipboard, Text: "next phone copy"})
+	for _, s := range allowed {
+		var event struct {
+			Payload struct {
+				CopySource   string `json:"copySource"`
+				CopySequence uint64 `json:"copySequence"`
+			} `json:"payload"`
+		}
+		if err := json.Unmarshal(<-s.output, &event); err != nil {
+			t.Fatal(err)
+		}
+		if event.Payload.CopySource != sourceID || event.Payload.CopySequence != 2 {
+			t.Fatal("next phone copy must advance within the same source")
 		}
 	}
 	h.deviceMessage(&capture.Stream{}, scrcpy.DeviceMessage{Type: scrcpy.DeviceClipboard, Text: "已断开的采集"})

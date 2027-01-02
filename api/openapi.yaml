@@ -1017,6 +1017,8 @@ paths:
         客户端必须在实际呈现新代次画面后，以 requestVideoFrameCallback 的 rtpTimestamp
         发送 frame-ready，不能把收到信令、视频 track 或 frame-boundary 当成已经呈现。
         手机剪贴板变化通过 clipboard.changed 发送给当前有控制权限的会话，不发给 readonly。
+        payload 含 text、copySource（设备媒体生命周期唯一标识）与 copySequence（该来源单调递增的复制序号）；
+        同次复制对所有会话使用相同标识，网页跨窗口仅广播该标识的写入完成，不传文本。
         网页仅在当前页分设备保存最多 20 条内存历史，手机回声与同内容发送确认合并，不写日志。
         仅系统偏好 clipboardSync 开启时，网页才自动把 clipboard.changed 文本写入浏览器所在电脑的剪贴板；切换不影响会话。
         确认可以是该代次关键帧之后实际发送的帧，不要求浏览器恰好报告 IDR 本身。
