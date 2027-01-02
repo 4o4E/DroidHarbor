@@ -1017,7 +1017,8 @@ paths:
         客户端必须在实际呈现新代次画面后，以 requestVideoFrameCallback 的 rtpTimestamp
         发送 frame-ready，不能把收到信令、视频 track 或 frame-boundary 当成已经呈现。
         手机剪贴板变化通过 clipboard.changed 发送给当前有控制权限的会话，不发给 readonly。
-        网页仅在当前页分设备保存最多 20 条内存历史，手机回声与同内容发送确认合并，不写电脑系统剪贴板或日志。
+        网页仅在当前页分设备保存最多 20 条内存历史，手机回声与同内容发送确认合并，不写日志。
+        仅系统偏好 clipboardSync 开启时，网页才自动把 clipboard.changed 文本写入浏览器所在电脑的剪贴板；切换不影响会话。
         确认可以是该代次关键帧之后实际发送的帧，不要求浏览器恰好报告 IDR 本身。
         同画面代次下的传输丢包（PLI）或队列积压自愈及同尺寸编码器重置不撤销已就绪前台会话的输入许可；安全释放输入（release）不受关键帧门禁拦截。
         旧代次输入拒绝；帧确认不包含设备操作，确认失败不能重放此前的设备输入。
@@ -1591,7 +1592,7 @@ paths:
   /api/v1/system-preferences:
     get:
       operationId: getSystemPreferences
-      summary: 读取音频默认值、增强上限和有序小窗倍率
+      summary: 读取音频默认值、增强上限、有序小窗倍率和手机剪贴板自动同步开关
       security: [{adminSession: []}]
       responses:
         '200':
@@ -1796,10 +1797,14 @@ components:
     SystemPreferences:
       type: object
       additionalProperties: false
-      required: [audioDefault, windowScales, audioGainMax, revision]
+      required: [audioDefault, windowScales, audioGainMax, clipboardSync, revision]
       properties:
         audioDefault: {type: string, enum: [muted, device, browser]}
         audioGainMax: {type: number, minimum: 1, default: 3}
+        clipboardSync:
+          type: boolean
+          default: false
+          description: 手机复制的文本自动写入浏览器所在电脑的剪贴板。
         windowScales:
           type: array
           minItems: 1

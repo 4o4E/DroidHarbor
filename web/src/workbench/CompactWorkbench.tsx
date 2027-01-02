@@ -16,6 +16,7 @@ import { useDeviceRuntimeNotification, useInitializedDevice } from '@/devices/De
 import { WindowScaleButton } from './WindowScaleButton'
 import { PreviewAudio } from '@/media/PreviewAudio'
 import { useCompactTarget } from './useCompactTarget'
+import { useClipboardSync } from './useClipboardSync'
 
 type CompactWorkbenchProps = { initialDeviceId: string | null; initialMode: string | null }
 
@@ -63,7 +64,8 @@ function CompactSession({ device, mode, scale, onScaleChange }: { device: Device
   const initializedSize = useRef(false)
   const screenAreaRef = useRef<HTMLDivElement | null>(null)
   const [availableArea, setAvailableArea] = useState({ width: 0, height: 0 })
-  const session = useMediaSession(device.deviceId, mode, initialized && sessionAllowed)
+  const syncToComputer = useClipboardSync()
+  const session = useMediaSession(device.deviceId, mode, initialized && sessionAllowed, syncToComputer)
   const rebootBlocked = deviceRebootBlocked(device)
   const canControl = !rebootBlocked && mode === 'control' && session.status === 'connected' && session.ready && !!session.sessionId
   const savedSize = deviceDisplaySize(device)

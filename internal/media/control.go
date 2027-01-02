@@ -1124,8 +1124,8 @@ func (h *hub) deviceMessage(source *capture.Stream, message scrcpy.DeviceMessage
 			session.beginEnd(problem(503, "CONTROL_BACKPRESSURE", "控制响应队列已达到上限"))
 		}
 	}
-	// Clipboard text stays on authorized control channels; readonly viewers,
-	// logs and the desktop system clipboard never receive these events.
+	// Clipboard text stays on authorized control channels; readonly viewers and
+	// logs never receive it. Each browser applies the clipboard sync preference.
 	for _, member := range listeners {
 		ctx, cancel := context.WithTimeout(member.ctx, controlTimeout)
 		err := member.check(ctx, true)

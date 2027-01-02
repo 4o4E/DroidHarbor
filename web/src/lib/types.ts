@@ -1,6 +1,6 @@
 export type SessionMode = 'readonly' | 'control'
 export type AudioRoute = 'muted' | 'device' | 'browser'
-export interface SystemPreferences { audioDefault: AudioRoute; windowScales: number[]; audioGainMax: number; revision: number }
+export interface SystemPreferences { audioDefault: AudioRoute; windowScales: number[]; audioGainMax: number; clipboardSync: boolean; revision: number }
 export type ConnectionState = 'online' | 'offline' | 'unauthorized'
 export type RebootState = 'rebooting' | 'waiting_for_unlock' | 'recovery_unconfirmed' | 'not_observed'
 export type AllocationState = 'available' | 'leased' | 'reclaiming' | 'quarantined' | 'maintenance'
